@@ -27,6 +27,7 @@ import org.apache.shenyu.admin.model.dto.DiscoveryUpstreamDTO;
 import org.apache.shenyu.admin.model.dto.ProxySelectorDTO;
 import org.apache.shenyu.admin.model.entity.DiscoveryDO;
 import org.apache.shenyu.admin.model.entity.DiscoveryUpstreamDO;
+import org.apache.shenyu.admin.service.fencing.RegistrationFencingGuard;
 import org.apache.shenyu.admin.transfer.DiscoveryTransfer;
 import org.apache.shenyu.common.dto.DiscoverySyncData;
 import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
@@ -37,7 +38,7 @@ import org.apache.shenyu.common.utils.UUIDUtils;
 import org.apache.shenyu.registry.api.ShenyuInstanceRegisterRepository;
 import org.apache.shenyu.registry.api.config.RegisterConfig;
 import org.apache.shenyu.registry.api.entity.InstanceEntity;
-import org.apache.shenyu.spi.ExtensionLoader;
+import org.apache.shenyu.registry.core.ShenyuInstanceRegisterRepositoryFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -73,13 +74,27 @@ public abstract class AbstractDiscoveryProcessor implements DiscoveryProcessor, 
 
     private final DiscoveryUpstreamMapper discoveryUpstreamMapper;
 
+    private final RegistrationFencingGuard registrationFencingGuard;
+
     /**
      * DefaultDiscoveryProcessor.
      *
      * @param discoveryUpstreamMapper discoveryUpstreamMapper
      */
     public AbstractDiscoveryProcessor(final DiscoveryUpstreamMapper discoveryUpstreamMapper) {
+        this(discoveryUpstreamMapper, null);
+    }
+
+    /**
+     * Create a discovery processor with the shared selector write guard.
+     *
+     * @param discoveryUpstreamMapper discovery upstream mapper
+     * @param registrationFencingGuard selector write guard
+     */
+    public AbstractDiscoveryProcessor(final DiscoveryUpstreamMapper discoveryUpstreamMapper,
+                                      final RegistrationFencingGuard registrationFencingGuard) {
         this.discoveryUpstreamMapper = discoveryUpstreamMapper;
+        this.registrationFencingGuard = registrationFencingGuard;
         this.discoveryServiceCache = new ConcurrentHashMap<>();
         this.dataChangedEventListenerCache = new ConcurrentHashMap<>();
     }
@@ -97,7 +112,7 @@ public abstract class AbstractDiscoveryProcessor implements DiscoveryProcessor, 
         discoveryConfig.setRegisterType(type);
         discoveryConfig.setProps(properties);
         discoveryConfig.setServerLists(discoveryDO.getServerList());
-        ShenyuInstanceRegisterRepository discoveryService = ExtensionLoader.getExtensionLoader(ShenyuInstanceRegisterRepository.class).getJoin(type);
+        ShenyuInstanceRegisterRepository discoveryService = ShenyuInstanceRegisterRepositoryFactory.loadRepository(type);
         discoveryService.init(discoveryConfig);
         discoveryServiceCache.put(discoveryDO.getId(), discoveryService);
         dataChangedEventListenerCache.put(discoveryDO.getId(), new HashSet<>());
@@ -132,7 +147,13 @@ public abstract class AbstractDiscoveryProcessor implements DiscoveryProcessor, 
         String key = buildProxySelectorKey(discoveryHandlerDTO.getListenerNode());
         Optional.ofNullable(dataChangedEventListenerCache.get(discoveryHandlerDTO.getDiscoveryId())).ifPresent(cacheKey -> {
             cacheKey.remove(key);
-            shenyuDiscoveryService.unWatchInstances(key);
+            if (cacheKey.isEmpty()) {
+                // converge the map instead of leaving an empty tombstone set behind forever
+                dataChangedEventListenerCache.remove(discoveryHandlerDTO.getDiscoveryId());
+            }
+            // removeDiscovery drops the service entry but leaves the listener-cache key behind;
+            // with the service already closed there is nothing to unwatch, but the delete event must still fire
+            Optional.ofNullable(shenyuDiscoveryService).ifPresent(service -> service.unWatchInstances(key));
             DataChangedEvent dataChangedEvent = new DataChangedEvent(ConfigGroupEnum.PROXY_SELECTOR, DataEventTypeEnum.DELETE,
                     Collections.singletonList(DiscoveryTransfer.INSTANCE.mapToData(proxySelectorDTO)));
             eventPublisher.publishEvent(dataChangedEvent);
@@ -165,6 +186,9 @@ public abstract class AbstractDiscoveryProcessor implements DiscoveryProcessor, 
 
     @Override
     public void fetchAll(final DiscoveryHandlerDTO discoveryHandlerDTO, final ProxySelectorDTO proxySelectorDTO) {
+        if (Objects.nonNull(registrationFencingGuard)) {
+            registrationFencingGuard.assertSelectorWriteAllowed(proxySelectorDTO.getId());
+        }
         String discoveryId = discoveryHandlerDTO.getDiscoveryId();
         if (discoveryServiceCache.containsKey(discoveryId)) {
             ShenyuInstanceRegisterRepository shenyuDiscoveryService = discoveryServiceCache.get(discoveryId);
@@ -204,11 +228,18 @@ public abstract class AbstractDiscoveryProcessor implements DiscoveryProcessor, 
                     discoveryUpstreamMapper.insert(discoveryUpstreamDO);
                 }
             }
+            // Publish persisted configuration instead of registry defaults for existing upstreams.
+            List<DiscoveryUpstreamData> persistedUpstreamDataList = discoveryUpstreamMapper.selectByDiscoveryHandlerId(discoveryHandlerDTO.getId()).stream()
+                    .map(upstream -> {
+                        DiscoveryUpstreamData data = DiscoveryTransfer.INSTANCE.mapToData(upstream);
+                        data.setNamespaceId(upstream.getNamespaceId());
+                        return data;
+                    }).collect(Collectors.toList());
             DiscoverySyncData discoverySyncData = new DiscoverySyncData();
             discoverySyncData.setSelectorId(proxySelectorDTO.getId());
             discoverySyncData.setSelectorName(proxySelectorDTO.getName());
             discoverySyncData.setPluginName(proxySelectorDTO.getPluginName());
-            discoverySyncData.setUpstreamDataList(discoveryUpstreamDataList);
+            discoverySyncData.setUpstreamDataList(persistedUpstreamDataList);
             discoverySyncData.setNamespaceId(proxySelectorDTO.getNamespaceId());
             DataChangedEvent dataChangedEvent = new DataChangedEvent(ConfigGroupEnum.DISCOVER_UPSTREAM, DataEventTypeEnum.UPDATE, Collections.singletonList(discoverySyncData));
             eventPublisher.publishEvent(dataChangedEvent);
@@ -242,7 +273,7 @@ public abstract class AbstractDiscoveryProcessor implements DiscoveryProcessor, 
         discoverySyncData.setNamespaceId(proxySelectorDTO.getNamespaceId());
         discoverySyncData.setDiscoveryHandlerId(discoveryHandlerDTO.getId());
         return new DiscoveryDataChangedEventSyncListener(eventPublisher, discoveryUpstreamMapper,
-                new CustomDiscoveryUpstreamParser(customMap), discoverySyncData, discoveryHandlerDTO.getDiscoveryId());
+                new CustomDiscoveryUpstreamParser(customMap), discoverySyncData, discoveryHandlerDTO.getDiscoveryId(), registrationFencingGuard);
     }
 
     /**
@@ -252,7 +283,7 @@ public abstract class AbstractDiscoveryProcessor implements DiscoveryProcessor, 
      * @param proxySelectorDTO proxySelectorDTO
      */
     public void addDiscoverySyncDataListener(final DiscoveryHandlerDTO discoveryHandlerDTO, final ProxySelectorDTO proxySelectorDTO) {
-        final DataChangedEventListener changedEventListener = this.getChangedEventListener(discoveryHandlerDTO.getDiscoveryId());
+        final DataChangedEventListener changedEventListener = this.getChangedEventListener(discoveryHandlerDTO.getDiscoveryId(), buildProxySelectorKey(discoveryHandlerDTO.getListenerNode()));
         if (Objects.nonNull(changedEventListener)) {
             DiscoverySyncData discoverySyncData = new DiscoverySyncData();
             discoverySyncData.setPluginName(proxySelectorDTO.getPluginName());
@@ -286,27 +317,30 @@ public abstract class AbstractDiscoveryProcessor implements DiscoveryProcessor, 
      * @return set
      */
     public Set<String> getCacheKey(final String discoveryId) {
-        return dataChangedEventListenerCache.get(discoveryId);
+        // computeIfAbsent keeps re-registration safe after removeProxySelector dropped an emptied set
+        return dataChangedEventListenerCache.computeIfAbsent(discoveryId, k -> new HashSet<>());
     }
 
     /**
      * addChangedEventListener.
      *
      * @param discoveryId discoveryId
+     * @param key watched service key
      * @param dataChangedEventListener dataChangedEventListener
      */
-    public void addChangedEventListener(final String discoveryId, final DataChangedEventListener dataChangedEventListener) {
-        this.dataChangedEventListenerMap.put(discoveryId, dataChangedEventListener);
+    public void addChangedEventListener(final String discoveryId, final String key, final DataChangedEventListener dataChangedEventListener) {
+        this.dataChangedEventListenerMap.put(discoveryId + ":" + key, dataChangedEventListener);
     }
 
     /**
      * getChangedEventListener.
      *
      * @param discoveryId discoveryId
+     * @param key watched service key
      * @return {@link DataChangedEventListener}
      */
-    public DataChangedEventListener getChangedEventListener(final String discoveryId) {
-        return this.dataChangedEventListenerMap.get(discoveryId);
+    public DataChangedEventListener getChangedEventListener(final String discoveryId, final String key) {
+        return this.dataChangedEventListenerMap.get(discoveryId + ":" + key);
     }
 
     /**

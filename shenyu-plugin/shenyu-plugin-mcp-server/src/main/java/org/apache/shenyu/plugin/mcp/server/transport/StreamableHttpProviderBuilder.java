@@ -42,6 +42,21 @@ public class StreamableHttpProviderBuilder {
 
     private String endpoint = DEFAULT_ENDPOINT;
 
+    private String allowedHeaders;
+
+    private McpSessionPolicy sessionPolicy = McpSessionPolicy.unlimited();
+
+    /**
+     * Set per-transport session capacity and idle expiry.
+     *
+     * @param sessionPolicy validated startup policy
+     * @return this builder
+     */
+    public StreamableHttpProviderBuilder sessionPolicy(final McpSessionPolicy sessionPolicy) {
+        this.sessionPolicy = sessionPolicy;
+        return this;
+    }
+
     /**
      * Sets the ObjectMapper for JSON serialization/deserialization.
      *
@@ -69,6 +84,17 @@ public class StreamableHttpProviderBuilder {
     }
 
     /**
+     * Sets configured CORS allow headers.
+     *
+     * @param allowedHeaders comma-separated headers from configuration
+     * @return this builder for method chaining
+     */
+    public StreamableHttpProviderBuilder allowedHeaders(final String allowedHeaders) {
+        this.allowedHeaders = allowedHeaders;
+        return this;
+    }
+
+    /**
      * Builds a new ShenyuStreamableHttpServerTransportProvider instance.
      *
      * @return the configured transport provider
@@ -76,6 +102,6 @@ public class StreamableHttpProviderBuilder {
      */
     public ShenyuStreamableHttpServerTransportProvider build() {
         Assert.notNull(objectMapper, "ObjectMapper must be configured");
-        return new ShenyuStreamableHttpServerTransportProvider(objectMapper, endpoint);
+        return new ShenyuStreamableHttpServerTransportProvider(objectMapper, endpoint, allowedHeaders, sessionPolicy);
     }
 }

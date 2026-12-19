@@ -27,6 +27,11 @@ import java.util.Objects;
 public class InstanceInfoVO implements Serializable {
 
     private static final long serialVersionUID = -5798225577222473005L;
+
+    /**
+     * primary key.
+     */
+    private String id;
     
     /**
      * instance ip.
@@ -56,7 +61,7 @@ public class InstanceInfoVO implements Serializable {
     /**
      * status.
      */
-    private int instanceState;
+    private Integer instanceState;
     
     /**
      * created time.
@@ -73,6 +78,24 @@ public class InstanceInfoVO implements Serializable {
      */
     private long lastHeartBeatTime;
     
+    /**
+     * get id.
+     *
+     * @return id
+     */
+    public String getId() {
+        return id;
+    }
+
+    /**
+     * set id.
+     *
+     * @param id id
+     */
+    public void setId(final String id) {
+        this.id = id;
+    }
+
     /**
      * get instanceIp.
      *
@@ -204,7 +227,7 @@ public class InstanceInfoVO implements Serializable {
      *
      * @return instanceState
      */
-    public int getInstanceState() {
+    public Integer getInstanceState() {
         return instanceState;
     }
 
@@ -213,7 +236,7 @@ public class InstanceInfoVO implements Serializable {
      *
      * @param instanceState instanceState
      */
-    public void setInstanceState(final int instanceState) {
+    public void setInstanceState(final Integer instanceState) {
         this.instanceState = instanceState;
     }
 

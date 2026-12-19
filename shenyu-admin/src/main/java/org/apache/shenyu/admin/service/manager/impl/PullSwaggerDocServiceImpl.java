@@ -36,6 +36,7 @@ import org.apache.shenyu.common.constant.AdminConstants;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.util.UriComponentsBuilder;
 
@@ -54,13 +55,16 @@ import java.util.Set;
 public class PullSwaggerDocServiceImpl implements PullSwaggerDocService {
     private static final Logger LOG = LoggerFactory.getLogger(PullSwaggerDocServiceImpl.class);
 
-    private static final HttpUtils HTTP_UTILS = new HttpUtils();
-
     private static final String SWAGGER_V3_PATH = "/v3/api-docs";
 
     private static final long PULL_MIN_INTERVAL_TIME = 30 * 1000;
 
     private static final long DOC_LOCK_EXPIRED_TIME = 60 * 1000;
+
+    @Value("${shenyu.swagger.max-body-size:10485760}")
+    private long maxSwaggerBodySize;
+
+    private HttpUtils httpUtils = new HttpUtils();
 
     private final Interner<Object> interner = Interners.newWeakInterner();
 
@@ -84,17 +88,17 @@ public class PullSwaggerDocServiceImpl implements PullSwaggerDocService {
     @SuppressWarnings("unchecked")
     public void pullApiDocument(final UpstreamInstance instance) {
         TagVO tagVO = null;
-        synchronized (interner.intern(instance.getClusterName())) {
+        // An empty context path has no cluster name; still take a lock so the single root pull can proceed.
+        synchronized (interner.intern(StringUtils.defaultString(instance.getClusterName()))) {
             tagVO = saveTagVOAndAcquireLock(instance);
             if (!canPull(instance, tagVO)) {
-                LOG.info("api document has been pulled and cannot be pulled again，instance: {}", instance.getClusterName());
                 return;
             }
         }
         TagDO.TagExt tagExt = tagVO.getTagExt();
         long newRefreshTime = System.currentTimeMillis();
-        String url = getSwaggerRequestUrl(instance);
-        try (Response response = HTTP_UTILS.requestForResponse(url, Collections.EMPTY_MAP, Collections.EMPTY_MAP, HttpUtils.HTTPMethod.GET)) {
+        StringBuilder url = new StringBuilder();
+        try (Response response = openSwaggerResponse(instance, url)) {
             if (response.code() == HttpStatus.SC_NOT_FOUND) {
                 LOG.warn("add api document not found. clusterName={} url={}", instance.getClusterName(), url);
                 return;
@@ -102,7 +106,7 @@ public class PullSwaggerDocServiceImpl implements PullSwaggerDocService {
             if (response.code() != HttpStatus.SC_OK) {
                 throw new IOException(response.toString());
             }
-            final String body = response.body().string();
+            final String body = HttpUtils.readLimitedResponseBody(response.body(), maxSwaggerBodySize);
             docManager.addDocInfo(
                 instance,
                 body,
@@ -123,16 +127,23 @@ public class PullSwaggerDocServiceImpl implements PullSwaggerDocService {
     }
 
     private boolean canPull(final UpstreamInstance instance, final TagVO tagVO) {
-        boolean canPull = false;
-        if (Objects.isNull(tagVO) || Objects.isNull(tagVO.getTagExt()) || StringUtils.isEmpty(tagVO.getTagExt().getDocLock())) {
+        if (Objects.isNull(tagVO) || Objects.isNull(tagVO.getTagExt())) {
+            return false;
+        }
+        if (!isRefreshDue(instance, tagVO.getTagExt())) {
+            LOG.info("api document has been pulled and cannot be pulled again，instance: {}", instance.getClusterName());
+            return false;
+        }
+        if (StringUtils.isEmpty(tagVO.getTagExt().getDocLock())) {
             LOG.info("Unable to obtain lock for {}, retry after {} seconds.", instance.getClusterName(), DOC_LOCK_EXPIRED_TIME / 1000);
             return false;
         }
-        Long cacheLastStartUpTime = tagVO.getTagExt().getRefreshTime();
-        if (Objects.isNull(cacheLastStartUpTime) || instance.getStartupTime() > cacheLastStartUpTime + PULL_MIN_INTERVAL_TIME) {
-            canPull = true;
-        }
-        return canPull;
+        return true;
+    }
+
+    private boolean isRefreshDue(final UpstreamInstance instance, final TagDO.TagExt tagExt) {
+        Long lastRefreshTime = tagExt.getRefreshTime();
+        return Objects.isNull(lastRefreshTime) || instance.getStartupTime() > lastRefreshTime + PULL_MIN_INTERVAL_TIME;
     }
 
     private TagVO saveTagVOAndAcquireLock(final UpstreamInstance instance) {
@@ -141,6 +152,11 @@ public class PullSwaggerDocServiceImpl implements PullSwaggerDocService {
             TagVO tagVO = tagVOList.get(0);
             TagDO.TagExt tagExt = convertTagExt(tagVO.getExt());
             tagVO.setTagExt(tagExt);
+            // already refreshed: skip without taking the lock, so nothing has to be written back
+            if (!isRefreshDue(instance, tagExt)) {
+                tagExt.setDocLock(null);
+                return tagVO;
+            }
             if (StringUtils.isNotEmpty(tagExt.getDocLock()) && NumberUtils.toLong(tagExt.getDocLock(), 0) > System.currentTimeMillis()) {
                 tagExt.setDocLock(null);
                 return tagVO;
@@ -175,12 +191,53 @@ public class PullSwaggerDocServiceImpl implements PullSwaggerDocService {
         return StringUtils.isNotEmpty(ext) ? GsonUtils.getInstance().fromJson(ext, TagDO.TagExt.class) : new TagDO.TagExt();
     }
 
+    /**
+     * Open the swagger document response.
+     * The registered context path is requested first so a real servlet context-path still wins.
+     * The backend root is tried once only after HTTP 404 when the context path is a real prefix.
+     *
+     * @param instance upstream whose document is being pulled
+     * @param url url of the response that is returned
+     * @return swagger response, which the caller closes
+     * @throws IOException when the HTTP call fails
+     */
+    private Response openSwaggerResponse(final UpstreamInstance instance, final StringBuilder url) throws IOException {
+        url.setLength(0);
+        url.append(getSwaggerRequestUrl(instance));
+        Response response = requestSwagger(url.toString());
+        if (response.code() != HttpStatus.SC_NOT_FOUND || !shouldRetrySwaggerAtRoot(instance.getContextPath())) {
+            return response;
+        }
+        response.close();
+        url.setLength(0);
+        url.append(getSwaggerRootRequestUrl(instance));
+        return requestSwagger(url.toString());
+    }
+
+    private boolean shouldRetrySwaggerAtRoot(final String contextPath) {
+        return StringUtils.isNotEmpty(contextPath) && !"/".equals(contextPath);
+    }
+
+    private Response requestSwagger(final String url) throws IOException {
+        return this.httpUtils.requestForResponse(url, Collections.emptyMap(), Collections.emptyMap(), HttpUtils.HTTPMethod.GET);
+    }
+
     private String getSwaggerRequestUrl(final UpstreamInstance instance) {
+        return buildSwaggerRequestUrl(instance, true);
+    }
+
+    private String getSwaggerRootRequestUrl(final UpstreamInstance instance) {
+        return buildSwaggerRequestUrl(instance, false);
+    }
+
+    private String buildSwaggerRequestUrl(final UpstreamInstance instance, final boolean includeContextPath) {
         UriComponentsBuilder uriComponentsBuilder = UriComponentsBuilder.newInstance();
-        uriComponentsBuilder.scheme("http");
+        uriComponentsBuilder.scheme(instance.getScheme());
         uriComponentsBuilder.host(instance.getIp());
         uriComponentsBuilder.port(instance.getPort());
-        uriComponentsBuilder.path(Optional.ofNullable(instance.getContextPath()).orElse(""));
+        if (includeContextPath) {
+            uriComponentsBuilder.path(Optional.ofNullable(instance.getContextPath()).orElse(""));
+        }
         uriComponentsBuilder.path(SWAGGER_V3_PATH);
         return uriComponentsBuilder.build().toUriString();
     }

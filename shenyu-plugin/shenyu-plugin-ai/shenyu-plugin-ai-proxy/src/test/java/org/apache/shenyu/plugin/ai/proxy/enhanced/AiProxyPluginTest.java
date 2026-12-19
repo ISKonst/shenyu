@@ -17,326 +17,602 @@
 
 package org.apache.shenyu.plugin.ai.proxy.enhanced;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.shenyu.common.constant.Constants;
+import org.apache.shenyu.common.dto.AgentRequestContext;
+import org.apache.shenyu.common.dto.PluginData;
+import org.apache.shenyu.common.dto.ProxyApiKeyData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.dto.convert.rule.AiProxyHandle;
-import org.apache.shenyu.common.enums.AiModelProviderEnum;
+import org.apache.shenyu.common.enums.PluginEnum;
+import org.apache.shenyu.common.exception.ShenyuException;
+import org.apache.shenyu.common.metrics.AiAttemptEvent;
+import org.apache.shenyu.common.metrics.AiCallObserver;
+import org.apache.shenyu.common.metrics.AiCallOutcome;
+import org.apache.shenyu.common.metrics.AiRequestObservation;
+import org.apache.shenyu.common.metrics.AiTerminalEvent;
+import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.plugin.ai.common.config.AiCommonConfig;
-import org.apache.shenyu.plugin.ai.common.spring.ai.AiModelFactory;
-import org.apache.shenyu.plugin.ai.common.spring.ai.registry.AiModelFactoryRegistry;
 import org.apache.shenyu.plugin.ai.proxy.enhanced.cache.AiProxyApiKeyCache;
-import org.apache.shenyu.plugin.ai.proxy.enhanced.cache.ChatClientCache;
 import org.apache.shenyu.plugin.ai.proxy.enhanced.handler.AiProxyPluginHandler;
-import org.apache.shenyu.plugin.ai.proxy.enhanced.service.AiProxyConfigService;
-import org.apache.shenyu.plugin.ai.proxy.enhanced.service.AiProxyExecutorService;
-import org.apache.shenyu.plugin.api.ShenyuPluginChain;
-import org.apache.shenyu.plugin.api.result.ShenyuResult;
-import org.apache.shenyu.plugin.api.utils.SpringBeanUtils;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.model.AiUpstreamRequest;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.model.AiUpstreamResponse;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.protocol.AiProxyProtocolFactory;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.protocol.OpenAiChat;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.provider.AiProxyProviderFactory;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.provider.OpenAi;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.provider.OpenAiCompatible;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.service.AiProxyEngine;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.service.AiProxyRetryProperties;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.service.config.AiProxyConfigService;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.subscriber.CommonAiProxyApiKeyDataSubscriber;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.transport.AiProxyTransport;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.transport.AiTransportException;
 import org.apache.shenyu.plugin.base.utils.CacheKeyUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
-import org.mockito.MockedStatic;
-import org.mockito.junit.jupiter.MockitoExtension;
-import org.mockito.junit.jupiter.MockitoSettings;
-import org.mockito.quality.Strictness;
-import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.chat.model.ChatModel;
-import org.springframework.ai.chat.model.ChatResponse;
-import org.springframework.context.ApplicationContext;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.core.io.buffer.DefaultDataBufferFactory;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
-import org.springframework.web.server.ServerWebExchange;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.SignalType;
 import reactor.test.StepVerifier;
 
-import java.util.Optional;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.mockStatic;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.TimeoutException;
+
+import static org.apache.shenyu.plugin.ai.proxy.enhanced.AiProxyTestUtils.protocolRouteResolver;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Unit tests for {@link AiProxyPlugin}.
+ * Compatibility tests through AiProxyEngine instead of Spring AI clients.
  */
-@ExtendWith(MockitoExtension.class)
-@MockitoSettings(strictness = Strictness.LENIENT)
-public class AiProxyPluginTest {
+class AiProxyPluginTest {
 
     private static final String SELECTOR_ID = "selector-test";
 
-    private static final String REQUEST_BODY = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}";
+    private static final String REQUEST_BODY = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"unknown\":42}";
 
-    @Mock
-    private AiModelFactoryRegistry registry;
+    private final AiProxyPluginHandler handler = new AiProxyPluginHandler();
 
-    @Mock
-    private AiProxyConfigService configService;
+    private final SelectorData selector = new SelectorData();
 
-    @Mock
-    private AiProxyExecutorService executorService;
+    private final RuleData rule = new RuleData();
 
-    @Mock
-    private ChatClientCache chatClientCache;
+    private final List<AiUpstreamRequest> requests = new ArrayList<>();
 
-    @Mock
-    private AiModelFactory modelFactory;
-
-    @Mock
-    private ChatModel chatModel;
-
-    @Mock
-    private ChatClient chatClient;
-
-    private AiProxyPluginHandler aiProxyPluginHandler;
-
-    private AiProxyPlugin plugin;
-
-    private SelectorData selector;
-
-    private RuleData rule;
+    private AiProxyHandle handle;
 
     private MockServerWebExchange exchange;
 
-    private MockedStatic<AiProxyApiKeyCache> apiKeyCacheMockedStatic;
-
     @BeforeEach
-    public void setUp() {
-        aiProxyPluginHandler = new AiProxyPluginHandler(chatClientCache);
-        plugin = new AiProxyPlugin(registry, configService, executorService, chatClientCache, aiProxyPluginHandler);
-
-        selector = new SelectorData();
+    void setUp() {
         selector.setId(SELECTOR_ID);
-
-        rule = new RuleData();
-
+        handle = new AiProxyHandle();
+        handle.setProvider("OpenAI");
+        handle.setBaseUrl("https://main.example");
+        handle.setApiKey("primary-key");
+        handle.setModel("primary-model");
         exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").body(REQUEST_BODY));
-
-        ApplicationContext applicationContext = mock(ApplicationContext.class);
-        @SuppressWarnings("unchecked")
-        ShenyuResult<Object> resultMock = (ShenyuResult<Object>) mock(ShenyuResult.class);
-        when(resultMock.format(any(ServerWebExchange.class), any())).thenAnswer(invocation -> invocation.getArgument(1));
-        when(resultMock.contentType(any(ServerWebExchange.class), any())).thenReturn(MediaType.APPLICATION_JSON);
-        when(resultMock.result(any(ServerWebExchange.class), any())).thenAnswer(invocation -> invocation.getArgument(1));
-        when(applicationContext.getBean(ShenyuResult.class)).thenReturn(resultMock);
-        SpringBeanUtils.getInstance().setApplicationContext(applicationContext);
-
-        // Common mock behavior for model creation and cache
-        when(registry.getFactory(any(AiModelProviderEnum.class))).thenReturn(modelFactory);
-        when(modelFactory.createAiModel(any(AiCommonConfig.class))).thenReturn(chatModel);
-        when(chatClientCache.computeIfAbsent(anyString(), any())).thenAnswer(invocation -> {
-            // Always return the mock ChatClient to avoid any UnsupportedOperationException
-            return chatClient;
-        });
-
-        // mock static
-        apiKeyCacheMockedStatic = mockStatic(AiProxyApiKeyCache.class);
     }
 
     @AfterEach
-    public void tearDown() {
-        aiProxyPluginHandler.getSelectorCachedHandle().removeHandle(CacheKeyUtils.INST.getKey(SELECTOR_ID, Constants.DEFAULT_RULE));
-        SpringBeanUtils.getInstance().setApplicationContext(null);
-        apiKeyCacheMockedStatic.close();
-    }
-
-    private void setupSuccessMocks(final AiProxyHandle handle, final AiCommonConfig primaryConfig, final Optional<AiCommonConfig> fallbackConfig) {
-        aiProxyPluginHandler.getSelectorCachedHandle().cachedHandle(CacheKeyUtils.INST.getKey(SELECTOR_ID, Constants.DEFAULT_RULE), handle);
-        final ChatResponse chatResponse = mock(ChatResponse.class);
-
-        when(configService.resolvePrimaryConfig(handle)).thenReturn(primaryConfig);
-        when(configService.resolveDynamicFallbackConfig(primaryConfig, REQUEST_BODY)).thenReturn(fallbackConfig);
-        when(configService.resolveAdminFallbackConfig(primaryConfig, handle)).thenReturn(fallbackConfig);
-        when(configService.extractPrompt(anyString())).thenAnswer(invocation -> invocation.getArgument(0));
-        when(executorService.execute(any(), any(), any())).thenReturn(Mono.just(chatResponse));
+    void cleanup() {
+        AiProxyApiKeyCache.getInstance().refresh();
+        handler.getSelectorCachedHandle().removeHandle(CacheKeyUtils.INST.getKey(SELECTOR_ID, Constants.DEFAULT_RULE));
     }
 
     @Test
-    public void testExecuteSuccess() {
-        final AiProxyHandle handle = new AiProxyHandle();
-        final AiCommonConfig primaryConfig = new AiCommonConfig();
-        primaryConfig.setProvider(AiModelProviderEnum.OPEN_AI.getName());
-        setupSuccessMocks(handle, primaryConfig, Optional.empty());
-
-        StepVerifier.create(plugin.doExecute(exchange, mock(ShenyuPluginChain.class), selector, rule))
-                .expectSubscription()
-                .verifyComplete();
-
-        verify(configService).resolvePrimaryConfig(handle);
-        verify(configService).resolveDynamicFallbackConfig(primaryConfig, REQUEST_BODY);
-        verify(configService).resolveAdminFallbackConfig(primaryConfig, handle);
-        verify(executorService).execute(any(), any(), any());
+    void testExecuteSuccess() throws Exception {
+        AiProxyPlugin plugin = plugin(request -> Mono.just(response(201, "{\"choices\":[],\"vendor\":true}")));
+        StepVerifier.create(execute(plugin)).verifyComplete();
+        assertEquals(HttpStatus.CREATED, exchange.getResponse().getStatusCode());
+        assertEquals("{\"choices\":[],\"vendor\":true}", exchange.getResponse().getBodyAsString().block());
+        assertEquals("retained", exchange.getResponse().getHeaders().getFirst("X-Upstream"));
+        JsonNode forwarded = new ObjectMapper().readTree(requests.get(0).getBody());
+        assertEquals("primary-model", forwarded.get("model").asText());
+        assertEquals(42, forwarded.get("unknown").asInt());
+        assertEquals("Hello", forwarded.get("messages").get(0).get("content").asText());
     }
 
     @Test
-    public void testExecuteWithDynamicFallback() {
-        final AiProxyHandle handle = new AiProxyHandle();
-        final AiCommonConfig primaryConfig = new AiCommonConfig();
-        primaryConfig.setProvider(AiModelProviderEnum.OPEN_AI.getName());
-        final AiCommonConfig fallbackConfig = new AiCommonConfig();
-        fallbackConfig.setProvider(AiModelProviderEnum.DEEP_SEEK.getName());
-        setupSuccessMocks(handle, primaryConfig, Optional.of(fallbackConfig));
+    void nativeClientCredentialsDoNotEnablePassthroughOnAnExistingSelector() {
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/vendor/v1/messages?key=client-query-key")
+                .header("Authorization", "Bearer client-key").header("x-api-key", "client-header-key").body(REQUEST_BODY));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "{}"))))).verifyComplete();
 
-        when(configService.resolveDynamicFallbackConfig(primaryConfig, REQUEST_BODY)).thenReturn(Optional.of(fallbackConfig));
+        assertEquals(HttpStatus.OK, exchange.getResponse().getStatusCode());
+        assertEquals(1, requests.size());
+        AiUpstreamRequest upstream = requests.get(0);
+        assertEquals("https://main.example/v1/chat/completions", upstream.getUri().toString());
+        assertEquals(List.of("Bearer primary-key"), upstream.getHeaders().get("Authorization"));
+        assertFalse(upstream.getHeaders().keySet().stream().anyMatch(Constants.X_API_KEY::equalsIgnoreCase));
+    }
 
-        StepVerifier.create(plugin.doExecute(exchange, mock(ShenyuPluginChain.class), selector, rule))
-                .verifyComplete();
-
-        verify(executorService).execute(any(ChatClient.class), any(Optional.class), any());
+    @ParameterizedTest
+    @ValueSource(ints = {400, 401, 429, 500, 503})
+    void forwardsUpstreamErrorsAndHeaders(final int status) {
+        AiProxyPlugin plugin = plugin(request -> Mono.just(response(status, "{\"error\":\"upstream\",\"vendor\":true}")));
+        StepVerifier.create(execute(plugin)).verifyComplete();
+        assertEquals(status, exchange.getResponse().getStatusCode().value());
+        assertEquals("{\"error\":\"upstream\",\"vendor\":true}", exchange.getResponse().getBodyAsString().block());
+        assertEquals(status == 429 || status >= 500 ? 4 : 1, requests.size());
     }
 
     @Test
-    public void testExecuteWithValidProxyApiKey() {
-        final AiProxyHandle handle = new AiProxyHandle();
+    void testExecuteWithDynamicFallback() throws Exception {
+        handle.setFallbackConfig(fallback("admin"));
+        handle.setDynamicFallbackEnabled(true);
+        AiProxyHandle.FallbackConfig dynamic = fallback("dynamic");
+        dynamic.setMaxTokens(12);
+        handle.setFallbackTargets(Map.of("dynamic", dynamic));
+        String body = REQUEST_BODY.substring(0, REQUEST_BODY.length() - 1) + ",\"fallbackConfig\":{\"target\":\"dynamic\"}}";
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").body(body));
+        AiProxyPlugin plugin = plugin(request -> Mono.just(request.getUri().getHost().equals("main.example") ? response(500, "busy") : response(200, "fallback")));
+        StepVerifier.create(execute(plugin)).verifyComplete();
+        assertEquals(5, requests.size());
+        AiUpstreamRequest request = requests.get(4);
+        assertEquals("dynamic.example", request.getUri().getHost());
+        assertEquals(List.of("Bearer dynamic-key"), request.getHeaders().get("Authorization"));
+        JsonNode forwarded = new ObjectMapper().readTree(request.getBody());
+        assertEquals("dynamic-model", forwarded.get("model").asText());
+        assertEquals(12, forwarded.get("max_tokens").asInt());
+        assertFalse(forwarded.has("fallbackConfig"));
+        assertEquals("fallback", exchange.getResponse().getBodyAsString().block());
+    }
+
+    @Test
+    void testExecuteWithAdminFallback() {
+        handle.setFallbackConfig(fallback("admin"));
+        AiProxyPlugin plugin = plugin(request -> Mono.just(request.getUri().getHost().equals("main.example") ? response(500, "bad") : response(202, "admin")));
+        StepVerifier.create(execute(plugin)).verifyComplete();
+        assertEquals(5, requests.size());
+        assertEquals("admin.example", requests.get(4).getUri().getHost());
+        assertEquals(List.of("Bearer admin-key"), requests.get(4).getHeaders().get("Authorization"));
+        assertEquals(HttpStatus.ACCEPTED, exchange.getResponse().getStatusCode());
+    }
+
+    @Test
+    void testExecuteWithValidProxyApiKey() {
         handle.setProxyEnabled("true");
-        final AiCommonConfig primaryConfig = new AiCommonConfig();
-        primaryConfig.setProvider(AiModelProviderEnum.OPEN_AI.getName());
-        primaryConfig.setApiKey("original-key");
-
-        // setup request with proxy key
-        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").header(Constants.X_API_KEY, "proxy-key-valid").body(REQUEST_BODY));
-
-        // mock cache to return a real key
-        final AiProxyApiKeyCache apiKeyCache = mock(AiProxyApiKeyCache.class);
-        apiKeyCacheMockedStatic.when(AiProxyApiKeyCache::getInstance).thenReturn(apiKeyCache);
-        when(apiKeyCache.getRealApiKey(SELECTOR_ID, "proxy-key-valid")).thenReturn("real-key-from-cache");
-
-        setupSuccessMocks(handle, primaryConfig, Optional.empty());
-
-        StepVerifier.create(plugin.doExecute(exchange, mock(ShenyuPluginChain.class), selector, rule))
-                .expectSubscription()
-                .verifyComplete();
-
-        // verify that the api key was overridden
-        assertEquals("real-key-from-cache", primaryConfig.getApiKey());
+        AiProxyApiKeyCache.getInstance().cache(ProxyApiKeyData.builder().id("internal-id").selectorId(SELECTOR_ID).proxyApiKey("proxy-valid")
+                .realApiKey("real-key").enabled(true).build());
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").header(Constants.X_API_KEY, "proxy-valid").body(REQUEST_BODY));
+        List<org.apache.shenyu.common.audit.AgentInvocationAuditEvent> audits = new java.util.concurrent.CopyOnWriteArrayList<>();
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "ok")),
+                org.apache.shenyu.common.audit.AgentInvocationAuditBridge.ai(null, audits::add)))).verifyComplete();
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertEquals(2, audits.size()));
+        assertTrue(audits.stream().allMatch(event -> event.getApiKeyId().orElseThrow().equals("internal-id")));
+        assertEquals(List.of("Bearer real-key"), requests.get(0).getHeaders().get("Authorization"));
+        assertFalse(requests.get(0).getHeaders().containsKey(Constants.X_API_KEY));
+        assertEquals("primary-key", handle.getApiKey());
     }
 
     @Test
-    public void testExecuteWithInvalidProxyApiKey() {
-        final AiProxyHandle handle = new AiProxyHandle();
+    void testExecuteWithInvalidProxyApiKey() {
         handle.setProxyEnabled("true");
-        final AiCommonConfig primaryConfig = new AiCommonConfig();
-        primaryConfig.setProvider(AiModelProviderEnum.OPEN_AI.getName());
-
-        // setup request with proxy key
-        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").header(Constants.X_API_KEY, "proxy-key-invalid").body(REQUEST_BODY));
-
-        // mock cache to return null
-        final AiProxyApiKeyCache apiKeyCache = mock(AiProxyApiKeyCache.class);
-        apiKeyCacheMockedStatic.when(AiProxyApiKeyCache::getInstance).thenReturn(apiKeyCache);
-        when(apiKeyCache.getRealApiKey(SELECTOR_ID, "proxy-key-invalid")).thenReturn(null);
-
-        // cache the handle so plugin can read proxyEnabled
-        aiProxyPluginHandler.getSelectorCachedHandle()
-                .cachedHandle(CacheKeyUtils.INST.getKey(SELECTOR_ID, Constants.DEFAULT_RULE), handle);
-
-        when(configService.resolvePrimaryConfig(handle)).thenReturn(primaryConfig);
-
-        StepVerifier.create(plugin.doExecute(exchange, mock(ShenyuPluginChain.class), selector, rule))
-                .expectSubscription()
-                .verifyComplete();
-
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").header(Constants.X_API_KEY, "invalid").body(REQUEST_BODY));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "unexpected"))))).verifyComplete();
         assertEquals(HttpStatus.UNAUTHORIZED, exchange.getResponse().getStatusCode());
+        assertTrue(requests.isEmpty());
     }
 
     @Test
-    public void testExecuteWithAdminFallback() {
-        final AiProxyHandle handle = new AiProxyHandle();
-        final AiCommonConfig primaryConfig = new AiCommonConfig();
-        primaryConfig.setProvider(AiModelProviderEnum.OPEN_AI.getName());
-        final AiCommonConfig fallbackConfig = new AiCommonConfig();
-        fallbackConfig.setProvider(AiModelProviderEnum.DEEP_SEEK.getName());
-        setupSuccessMocks(handle, primaryConfig, Optional.empty());
-
-        when(configService.resolveDynamicFallbackConfig(primaryConfig, REQUEST_BODY)).thenReturn(Optional.empty());
-        when(configService.resolveAdminFallbackConfig(primaryConfig, handle)).thenReturn(Optional.of(fallbackConfig));
-
-        StepVerifier.create(plugin.doExecute(exchange, mock(ShenyuPluginChain.class), selector, rule))
-                .verifyComplete();
-
-        verify(executorService).execute(any(ChatClient.class), any(Optional.class), any());
+    void invalidProxyKeyRejectsBeforeReadingRequestBody() {
+        handle.setProxyEnabled("true");
+        BodyProbe body = new BodyProbe();
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").header(Constants.X_API_KEY, "invalid")
+                .body(body.flux(REQUEST_BODY)));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "unexpected"))))).verifyComplete();
+        assertEquals(HttpStatus.UNAUTHORIZED, exchange.getResponse().getStatusCode());
+        assertBodyNotSubscribed(body);
+        assertTrue(requests.isEmpty());
     }
 
     @Test
-    public void testCacheIsUsedForAdminFallbackClient() {
-        final AiProxyHandle handle = new AiProxyHandle();
-        final AiCommonConfig primaryConfig = new AiCommonConfig();
-        primaryConfig.setProvider(AiModelProviderEnum.OPEN_AI.getName());
-        final AiCommonConfig fallbackConfig = new AiCommonConfig();
-        fallbackConfig.setProvider(AiModelProviderEnum.DEEP_SEEK.getName());
-        
-        // Cache the handle for the test
-        aiProxyPluginHandler.getSelectorCachedHandle().cachedHandle(CacheKeyUtils.INST.getKey(SELECTOR_ID, Constants.DEFAULT_RULE), handle);
-        final ChatResponse chatResponse = mock(ChatResponse.class);
-        
-        // Setup all necessary mocks
-        when(configService.resolvePrimaryConfig(handle)).thenReturn(primaryConfig);
-        when(configService.resolveDynamicFallbackConfig(primaryConfig, REQUEST_BODY)).thenReturn(Optional.empty());
-        when(configService.resolveAdminFallbackConfig(primaryConfig, handle)).thenReturn(Optional.of(fallbackConfig));
-        when(configService.extractPrompt(anyString())).thenAnswer(invocation -> invocation.getArgument(0));
-        when(executorService.execute(any(), any(), any())).thenReturn(Mono.just(chatResponse));
-
-        // Execute the test - focus on successful execution rather than cache verification
-        StepVerifier.create(plugin.doExecute(exchange, mock(ShenyuPluginChain.class), selector, rule))
-                .verifyComplete();
-        
-        // Verify that the configuration methods were called correctly
-        verify(configService).resolvePrimaryConfig(handle);
-        verify(configService).resolveAdminFallbackConfig(primaryConfig, handle);
-        verify(executorService).execute(any(), any(), any());
+    void disabledProxyKeyRejectsBeforeReadingRequestBody() {
+        handle.setProxyEnabled("true");
+        AiProxyApiKeyCache.getInstance().cache(ProxyApiKeyData.builder().selectorId(SELECTOR_ID).proxyApiKey("proxy-disabled")
+                .realApiKey("real-key").enabled(false).build());
+        BodyProbe body = new BodyProbe();
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").header(Constants.X_API_KEY, "proxy-disabled")
+                .body(body.flux(REQUEST_BODY)));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "unexpected"))))).verifyComplete();
+        assertEquals(HttpStatus.UNAUTHORIZED, exchange.getResponse().getStatusCode());
+        assertBodyNotSubscribed(body);
+        assertTrue(requests.isEmpty());
     }
 
     @Test
-    public void testCreateChatModelThrowsException() {
-        final AiProxyHandle handle = new AiProxyHandle();
-        final AiCommonConfig primaryConfig = new AiCommonConfig();
-        primaryConfig.setProvider("InvalidProvider");
-        
-        // Cache the handle for the test
-        aiProxyPluginHandler.getSelectorCachedHandle().cachedHandle(CacheKeyUtils.INST.getKey(SELECTOR_ID, Constants.DEFAULT_RULE), handle);
-        
-        // Mock config service to return the invalid config
-        when(configService.resolvePrimaryConfig(handle)).thenReturn(primaryConfig);
-        when(configService.resolveDynamicFallbackConfig(primaryConfig, REQUEST_BODY)).thenReturn(Optional.empty());
-        when(configService.resolveAdminFallbackConfig(primaryConfig, handle)).thenReturn(Optional.empty());
-        when(configService.extractPrompt(anyString())).thenAnswer(invocation -> invocation.getArgument(0));
-        
-        // Mock registry to return null factory for invalid provider - this should cause IllegalArgumentException
-        when(registry.getFactory(any())).thenReturn(null);
-        
-        // Mock executorService to return a proper Mono to avoid NullPointerException
-        when(executorService.execute(any(), any(), any())).thenReturn(Mono.error(new IllegalArgumentException("AI model factory not found")));
-
-        StepVerifier.create(plugin.doExecute(exchange, mock(ShenyuPluginChain.class), selector, rule))
-                .expectError(IllegalArgumentException.class)
-                .verify();
+    void missingProxyKeyIsUnauthorizedBeforeReadingRequestBody() {
+        handle.setProxyEnabled("true");
+        BodyProbe body = new BodyProbe();
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").body(body.flux(REQUEST_BODY)));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "unexpected"))))).verifyComplete();
+        assertEquals(HttpStatus.UNAUTHORIZED, exchange.getResponse().getStatusCode());
+        assertBodyNotSubscribed(body);
+        assertTrue(requests.isEmpty());
     }
 
     @Test
-    public void testExecutorServiceError() {
-        final AiProxyHandle handle = new AiProxyHandle();
-        final AiCommonConfig primaryConfig = new AiCommonConfig();
-        primaryConfig.setProvider(AiModelProviderEnum.OPEN_AI.getName());
-        final RuntimeException exception = new RuntimeException("AI execution failed");
-        setupSuccessMocks(handle, primaryConfig, Optional.empty());
+    void invalidProxyKeyRejectsOversizedBodyWithoutAggregatingIt() {
+        handle.setProxyEnabled("true");
+        BodyProbe body = new BodyProbe();
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").header(Constants.X_API_KEY, "invalid")
+                .body(body.flux("x".repeat(5 * 1024 * 1024 + 1))));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "unexpected"))))).verifyComplete();
+        assertEquals(HttpStatus.UNAUTHORIZED, exchange.getResponse().getStatusCode());
+        assertBodyNotSubscribed(body);
+        assertTrue(requests.isEmpty());
+    }
 
-        when(executorService.execute(any(), any(), any())).thenReturn(Mono.error(exception));
+    @Test
+    void validProxyKeyStillEnforcesBodyLimit() {
+        handle.setProxyEnabled("true");
+        AiProxyApiKeyCache.getInstance().cache(ProxyApiKeyData.builder().selectorId(SELECTOR_ID).proxyApiKey("proxy-valid")
+                .realApiKey("real-key").enabled(true).build());
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").header(Constants.X_API_KEY, "proxy-valid")
+                .body("x".repeat(5 * 1024 * 1024 + 1)));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "unexpected"))))).verifyComplete();
+        assertEquals(HttpStatus.PAYLOAD_TOO_LARGE, exchange.getResponse().getStatusCode());
+        assertTrue(requests.isEmpty());
+    }
 
-        StepVerifier.create(plugin.doExecute(exchange, mock(ShenyuPluginChain.class), selector, rule))
-                .expectErrorMatches(exception::equals)
-                .verify();
+    @Test
+    void testRequestBodyTooLarge() {
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").body("x".repeat(5 * 1024 * 1024 + 1)));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "unexpected"))))).verifyComplete();
+        assertEquals(HttpStatus.PAYLOAD_TOO_LARGE, exchange.getResponse().getStatusCode());
+        assertTrue(requests.isEmpty());
+    }
 
-        verify(configService).resolvePrimaryConfig(handle);
-        verify(configService).resolveDynamicFallbackConfig(primaryConfig, REQUEST_BODY);
-        verify(configService).resolveAdminFallbackConfig(primaryConfig, handle);
-        verify(executorService).execute(any(), any(), any());
+    @ParameterizedTest
+    @ValueSource(strings = {"", "invalid", "{}", "[]"})
+    void invalidRequestBodiesAreRejectedBeforeUpstream(final String body) {
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").body(body));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "unexpected"))))).verifyComplete();
+        assertEquals(HttpStatus.BAD_REQUEST, exchange.getResponse().getStatusCode());
+        assertTrue(requests.isEmpty());
+    }
+
+    @Test
+    void streamsWithoutWaitingForCompletionAndCancellationReachesTransport() {
+        handle.setStream(true);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        List<String> received = new ArrayList<>();
+        exchange.getResponse().setWriteHandler(body -> body.doOnNext(buffer -> {
+            received.add(buffer.toString(StandardCharsets.UTF_8));
+            DataBufferUtils.release(buffer);
+        }).then());
+        AiProxyPlugin plugin = plugin(request -> Mono.just(new AiUpstreamResponse(200, Map.of(), Flux.just(bytes("data: {\"vendor\":true}\n\n"))
+                .concatWith(Flux.never()).doOnCancel(() -> cancelled.set(true)))));
+        StepVerifier.create(execute(plugin)).thenAwait(Duration.ofMillis(20)).thenCancel().verify(Duration.ofSeconds(3));
+        assertEquals(List.of("data: {\"vendor\":true}\n\n"), received);
+        assertTrue(cancelled.get());
+        assertEquals("text/event-stream", exchange.getResponse().getHeaders().getFirst("Content-Type"));
+    }
+
+    @Test
+    void explicitClientStreamFalseOverridesSelectorDefault() throws Exception {
+        handle.setStream(true);
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").body(REQUEST_BODY.substring(0, REQUEST_BODY.length() - 1) + ",\"stream\":false}"));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "normal"))))).verifyComplete();
+        assertEquals("normal", exchange.getResponse().getBodyAsString().block());
+        assertFalse(new ObjectMapper().readTree(requests.get(0).getBody()).get("stream").asBoolean());
+    }
+
+    @Test
+    void emitsDoneOnceAndPreservesUnknownSseFields() {
+        handle.setStream(true);
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "data: {\"reasoning_content\":\"thought\",\"usage\":{},\"unknown\":true}\n\ndata: [DONE]\n\n"))))).verifyComplete();
+        assertEquals("data: {\"reasoning_content\":\"thought\",\"usage\":{},\"unknown\":true}\n\ndata: [DONE]\n\n",
+                exchange.getResponse().getBodyAsString().block());
+    }
+
+    @Test
+    void errorsAfterCommitmentPropagateWithoutFallbackOrAnotherResponse() {
+        handle.setStream(true);
+        handle.setFallbackConfig(fallback("admin"));
+        List<String> received = new ArrayList<>();
+        exchange.getResponse().setWriteHandler(body -> body.doOnNext(buffer -> {
+            received.add(buffer.toString(StandardCharsets.UTF_8));
+            DataBufferUtils.release(buffer);
+        }).then());
+        AiProxyPlugin plugin = plugin(request -> Mono.just(new AiUpstreamResponse(200, Map.of(),
+                Flux.just(bytes("data: {\"first\":true}\n\n")).concatWith(Flux.error(failure())))));
+        StepVerifier.create(execute(plugin)).expectError(AiTransportException.class).verify();
+        assertEquals(1, requests.size());
+        assertEquals(List.of("data: {\"first\":true}\n\n"), received);
+        assertEquals(HttpStatus.OK, exchange.getResponse().getStatusCode());
+    }
+
+    @Test
+    void mapsConnectionFailureBeforeCommitmentToBadGateway() {
+        StepVerifier.create(execute(plugin(request -> Mono.error(failure())))).verifyComplete();
+        assertEquals(HttpStatus.BAD_GATEWAY, exchange.getResponse().getStatusCode());
+        assertEquals(4, requests.size());
+    }
+
+    @Test
+    void mapsOversizedRequestBeforeCommitmentToPayloadTooLarge() {
+        AiTransportException failure = new AiTransportException(
+                AiTransportException.Kind.REQUEST_TOO_LARGE, "request too large", null);
+        StepVerifier.create(execute(plugin(request -> Mono.error(failure)))).verifyComplete();
+        assertEquals(HttpStatus.PAYLOAD_TOO_LARGE, exchange.getResponse().getStatusCode());
+        assertEquals(1, requests.size());
+    }
+
+    @Test
+    void wrappedTimeoutKeepsTimeoutClassificationBeforeRecovery() {
+        final List<AiTerminalEvent> events = new ArrayList<>();
+        final AiProxyPlugin plugin = plugin(request -> Mono.error(new ShenyuException(new TimeoutException("upstream deadline"))), events::add);
+        StepVerifier.create(execute(plugin)).verifyComplete();
+        assertEquals(HttpStatus.BAD_REQUEST, exchange.getResponse().getStatusCode());
+        assertEquals(AiCallOutcome.TIMEOUT, events.get(0).outcome());
+    }
+
+    @Test
+    void filtersHopHeadersAndPreservesEndToEndHeaders() {
+        AiProxyPlugin plugin = plugin(request -> Mono.just(new AiUpstreamResponse(200, Map.of("Connection", List.of("X-Hop"),
+                "X-Hop", List.of("remove"), "Transfer-Encoding", List.of("chunked"), "X-End", List.of("keep")), Flux.just(bytes("ok")))));
+        StepVerifier.create(execute(plugin)).verifyComplete();
+        assertEquals("keep", exchange.getResponse().getHeaders().getFirst("X-End"));
+        assertFalse(exchange.getResponse().getHeaders().containsKey("Connection"));
+        assertFalse(exchange.getResponse().getHeaders().containsKey("X-Hop"));
+        assertFalse(exchange.getResponse().getHeaders().containsKey("Transfer-Encoding"));
+    }
+
+    @Test
+    void testGetOrderAndNamed() {
+        AiProxyPlugin plugin = plugin(request -> Mono.empty());
+        assertEquals(PluginEnum.AI_PROXY.getCode(), plugin.getOrder());
+        assertEquals(PluginEnum.AI_PROXY.getName(), plugin.named());
+    }
+
+    @Test
+    void standaloneSubscriptionsRemainAnonymousAndCannotRestoreExchangeIdentity() {
+        final List<AiTerminalEvent> events = new ArrayList<>();
+        final AiProxyPlugin plugin = plugin(request -> Mono.just(response(200, "{}")), events::add);
+        final Mono<Void> execution = Mono.defer(() -> {
+            // Each HTTP request owns its response; a committed response cannot be written twice.
+            final MockServerWebExchange current = MockServerWebExchange.from(MockServerHttpRequest.post("/test").body(REQUEST_BODY));
+            current.getAttributes().put(AgentRequestContext.EXCHANGE_ATTRIBUTE,
+                    new AgentRequestContext("forged", "llm", null, null).withIdentity("forged-tenant", "forged-subject"));
+            return plugin.doExecute(current, ignored -> Mono.empty(), selector, rule);
+        });
+        execution.block();
+        execution.block();
+        assertEquals(2, events.size());
+        assertNull(events.get(0).context().getTenant());
+        assertNull(events.get(0).context().getSubject());
+        assertNull(events.get(1).context().getTenant());
+        assertNull(events.get(1).context().getSubject());
+        assertNotEquals("forged", events.get(0).context().getRequestId());
+        assertNotEquals(events.get(0).context().getRequestId(), events.get(1).context().getRequestId());
+    }
+
+    @Test
+    void gatewayStateIsReusedWithoutDoubleTerminalEmission() {
+        final List<AiTerminalEvent> events = new ArrayList<>();
+        final AiRequestObservation owner = new AiRequestObservation(events::add,
+                new AgentRequestContext("gateway", "llm", "selector", "rule").withIdentity("tenant", "subject"));
+        execute(plugin(request -> Mono.just(response(200, "{}")), event -> {
+            throw new AssertionError("proxy must not publish a second logical event");
+        })).contextWrite(context -> context.put(AiRequestObservation.REACTOR_KEY, owner)).block();
+        assertTrue(events.isEmpty());
+        owner.finish(SignalType.ON_COMPLETE, 200);
+        assertEquals(1, events.size());
+        assertEquals("subject", events.get(0).context().getSubject());
+        assertEquals(1, events.get(0).attemptCount());
+    }
+
+    @Test
+    void preExecutionApiKeyRejectionHasZeroAttempts() {
+        final List<AiTerminalEvent> events = new ArrayList<>();
+        handle.setProxyEnabled("true");
+        execute(plugin(request -> Mono.error(new AssertionError("must not call upstream")), events::add)).block();
+        assertEquals(1, events.size());
+        assertEquals(401, events.get(0).httpStatus());
+        assertEquals(0, events.get(0).attemptCount());
+        assertEquals(AiCallOutcome.REJECTED, events.get(0).outcome());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {200, 400, 401, 429, 504})
+    void responseWriteFailureOverridesSuccessfulOrErrorHttpStatus(final int status) {
+        final List<AiTerminalEvent> events = new ArrayList<>();
+        final List<AiAttemptEvent> attempts = new ArrayList<>();
+        final AiCallObserver observer = new AiCallObserver() {
+            @Override
+            public void record(final AiTerminalEvent event) {
+                events.add(event);
+            }
+
+            @Override
+            public void recordAttempt(final AiAttemptEvent event) {
+                attempts.add(event);
+            }
+        };
+        exchange.getResponse().setWriteHandler(body -> body.doOnNext(DataBufferUtils::release).then(Mono.error(new IllegalStateException("write failed"))));
+        StepVerifier.withVirtualTime(() -> execute(plugin(request -> Mono.just(response(status, "{}")), observer)))
+                .thenAwait(Duration.ofSeconds(1)).expectError(IllegalStateException.class).verify();
+        assertEquals(1, events.size());
+        assertEquals(AiCallOutcome.ERROR, events.get(0).outcome());
+        assertEquals(status, events.get(0).httpStatus());
+        assertEquals(AiCallOutcome.ERROR, attempts.get(attempts.size() - 1).outcome());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {200, 400, 429, 504})
+    void cancellationOfResponseWriteWinsOverAssignedStatus(final int status) {
+        final List<AiTerminalEvent> events = new ArrayList<>();
+        final AtomicBoolean writing = new AtomicBoolean();
+        exchange.getResponse().setWriteHandler(body -> body.doOnNext(DataBufferUtils::release).then(Mono.<Void>never())
+                .doOnSubscribe(ignored -> writing.set(true)));
+        StepVerifier.withVirtualTime(() -> execute(plugin(request -> Mono.just(response(status, "{}")), events::add)))
+                .thenAwait(Duration.ofSeconds(1)).then(() -> assertTrue(writing.get())).thenCancel().verify();
+        assertEquals(1, events.size());
+        assertEquals(AiCallOutcome.CANCELLED, events.get(0).outcome());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{\"temperature\":-1}", "{\"temperature\":\"NaN\"}", "{\"temperature\":\"Infinity\"}",
+            "{\"maxTokens\":0}", "{\"maxTokens\":-1}", "{\"baseUrl\":\"https://example.org/%ZZ\"}",
+            "{\"baseUrl\":\"ftp://example.org\"}", "{\"baseUrl\":\"relative\"}", "{\"baseUrl\":\"https:///v1\"}",
+            "{\"baseUrl\":\"https://user:secret@example.org\"}", "{\"baseUrl\":\"https://example.org?token=secret\"}",
+            "{\"baseUrl\":\"https://example.org#fragment\"}", "{\"baseUrl\":\"https://example.org:0\"}", "{\"baseUrl\":\"https://example.org:65536\"}"})
+    void testInvalidSelectorOverrideIsRejectedWithoutChangingDefaults(final String overlay) {
+        PluginData defaults = new PluginData();
+        defaults.setConfig("{\"provider\":\"OpenAI\",\"baseUrl\":\"https://example.org\",\"apiKey\":\"global-key\",\"temperature\":0.2}");
+        handler.handlerPlugin(defaults);
+        final AiCommonConfig original = handler.getGlobalConfig();
+        handle = GsonUtils.getInstance().fromJson(overlay, AiProxyHandle.class);
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "unexpected"))))).verifyComplete();
+        assertEquals(HttpStatus.BAD_GATEWAY, exchange.getResponse().getStatusCode());
+        assertTrue(requests.isEmpty());
+        assertEquals(original, handler.getGlobalConfig());
+    }
+
+    @Test
+    void testPartialDefaultsCanBeCompletedBySelectorAndProxyKey() throws Exception {
+        PluginData defaults = new PluginData();
+        defaults.setConfig("{\"maxTokens\":64}");
+        handler.handlerPlugin(defaults);
+        final AiCommonConfig original = handler.getGlobalConfig();
+        handle.setApiKey(null);
+        handle.setProxyEnabled("true");
+        AiProxyApiKeyCache.getInstance().cache(ProxyApiKeyData.builder().selectorId(SELECTOR_ID).proxyApiKey("proxy-valid")
+                .realApiKey("real-key").enabled(true).build());
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").header(Constants.X_API_KEY, "proxy-valid").body(REQUEST_BODY));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "ok"))))).verifyComplete();
+        assertEquals(HttpStatus.OK, exchange.getResponse().getStatusCode());
+        assertEquals(List.of("Bearer real-key"), requests.get(0).getHeaders().get("Authorization"));
+        assertEquals(64, new ObjectMapper().readTree(requests.get(0).getBody()).get("max_completion_tokens").intValue());
+        assertEquals(original, handler.getGlobalConfig());
+    }
+
+    @Test
+    void testInvalidBodyMaxTokensIsStillRejectedBeforeConfigurationOverride() {
+        handle.setMaxTokens(64);
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test")
+                .body("{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":-1}"));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "unexpected"))))).verifyComplete();
+        assertEquals(HttpStatus.BAD_REQUEST, exchange.getResponse().getStatusCode());
+        assertTrue(requests.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"disable,malformed", "disable,semantic", "delete,malformed", "delete,semantic"})
+    void testRejectedDefaultsCannotRestoreRevokedProxyKey(final String operation, final String rejection) {
+        handle.setProxyEnabled("true");
+        PluginData defaults = new PluginData();
+        defaults.setConfig("{\"apiKey\":\"global-key\",\"model\":\"global-model\"}");
+        handler.handlerPlugin(defaults);
+        final AiCommonConfig original = handler.getGlobalConfig();
+        CommonAiProxyApiKeyDataSubscriber subscriber = new CommonAiProxyApiKeyDataSubscriber();
+        ProxyApiKeyData key = ProxyApiKeyData.builder().selectorId(SELECTOR_ID).proxyApiKey("proxy-revoked")
+                .realApiKey("real-key").enabled(true).build();
+        subscriber.onSubscribe(key);
+        assertEquals("real-key", AiProxyApiKeyCache.getInstance().getRealApiKey(SELECTOR_ID, "proxy-revoked"));
+        if ("disable".equals(operation)) {
+            key.setEnabled(false);
+            subscriber.onSubscribe(key);
+        } else {
+            subscriber.unSubscribe(key);
+        }
+        defaults.setConfig("malformed".equals(rejection) ? "{" : "{\"temperature\":-1}");
+        handler.handlerPlugin(defaults);
+        assertEquals(original, handler.getGlobalConfig());
+        BodyProbe body = new BodyProbe();
+        exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/test").header(Constants.X_API_KEY, "proxy-revoked")
+                .body(body.flux(REQUEST_BODY)));
+        StepVerifier.create(execute(plugin(request -> Mono.just(response(200, "unexpected"))))).verifyComplete();
+        assertEquals(HttpStatus.UNAUTHORIZED, exchange.getResponse().getStatusCode());
+        assertBodyNotSubscribed(body);
+        assertTrue(requests.isEmpty());
+    }
+
+    private AiProxyPlugin plugin(final AiProxyTransport transport) {
+        return plugin(transport, null);
+    }
+
+    private AiProxyPlugin plugin(final AiProxyTransport transport, final AiCallObserver observer) {
+        handler.getSelectorCachedHandle().cachedHandle(CacheKeyUtils.INST.getKey(SELECTOR_ID, Constants.DEFAULT_RULE), handle);
+        AiProxyEngine engine = AiProxyEngine.builder(new AiProxyProtocolFactory(List.of(new OpenAiChat())),
+                new AiProxyProviderFactory(List.of(new OpenAi(), new OpenAiCompatible("DeepSeek"))), protocolRouteResolver(), request -> {
+                    requests.add(request);
+                    return transport.execute(request);
+                })
+                .retryProperties(new AiProxyRetryProperties(3, 1, Duration.ZERO))
+                .observer(observer)
+                .build();
+        return new AiProxyPlugin(new AiProxyConfigService(handler), engine, handler, observer);
+    }
+
+    private Mono<Void> execute(final AiProxyPlugin plugin) {
+        return plugin.doExecute(exchange, current -> Mono.empty(), selector, rule);
+    }
+
+    private AiUpstreamResponse response(final int status, final String body) {
+        return new AiUpstreamResponse(status, Map.of("X-Upstream", List.of("retained")), Flux.just(bytes(body)));
+    }
+
+    private byte[] bytes(final String value) {
+        return value.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private void assertBodyNotSubscribed(final BodyProbe body) {
+        assertEquals(0, body.subscriptions.get());
+        assertEquals(0, body.reads.get());
+        assertEquals(0, body.cancellations.get());
+    }
+
+    private AiProxyHandle.FallbackConfig fallback(final String prefix) {
+        AiProxyHandle.FallbackConfig config = new AiProxyHandle.FallbackConfig();
+        config.setProvider("DeepSeek");
+        config.setBaseUrl("https://" + prefix + ".example");
+        config.setApiKey(prefix + "-key");
+        config.setModel(prefix + "-model");
+        return config;
+    }
+
+    private AiTransportException failure() {
+        return new AiTransportException(AiTransportException.Kind.IO_FAILURE, "fixture failure", null);
+    }
+
+    private static final class BodyProbe {
+
+        private final AtomicInteger subscriptions = new AtomicInteger();
+
+        private final AtomicInteger reads = new AtomicInteger();
+
+        private final AtomicInteger cancellations = new AtomicInteger();
+
+        private Flux<DataBuffer> flux(final String body) {
+            return Flux.<DataBuffer>just(new DefaultDataBufferFactory().wrap(body.getBytes(StandardCharsets.UTF_8)))
+                    .doOnSubscribe(subscription -> subscriptions.incrementAndGet())
+                    .doOnNext(buffer -> reads.incrementAndGet())
+                    .doOnCancel(cancellations::incrementAndGet);
+        }
     }
 }

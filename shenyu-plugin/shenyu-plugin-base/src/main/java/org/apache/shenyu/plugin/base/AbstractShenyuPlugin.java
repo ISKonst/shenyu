@@ -22,35 +22,35 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.shenyu.common.config.ShenyuConfig;
 import org.apache.shenyu.common.constant.Constants;
+import org.apache.shenyu.common.dto.BaseData;
 import org.apache.shenyu.common.dto.ConditionData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.enums.MatchModeEnum;
 import org.apache.shenyu.common.enums.SelectorTypeEnum;
-import org.apache.shenyu.common.enums.TrieCacheTypeEnum;
-import org.apache.shenyu.common.utils.ListUtil;
-import org.apache.shenyu.common.utils.LogUtils;
 import org.apache.shenyu.plugin.api.ShenyuPlugin;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
+import org.apache.shenyu.plugin.api.utils.RequestUrlUtils;
 import org.apache.shenyu.plugin.api.utils.SpringBeanUtils;
 import org.apache.shenyu.plugin.base.cache.BaseDataCache;
 import org.apache.shenyu.plugin.base.cache.MatchDataCache;
 import org.apache.shenyu.plugin.base.condition.strategy.MatchStrategyFactory;
-import org.apache.shenyu.plugin.base.trie.ShenyuTrie;
-import org.apache.shenyu.plugin.base.trie.ShenyuTrieNode;
+import org.apache.shenyu.plugin.base.match.SelectorRuleMatchObservation;
+import org.apache.shenyu.plugin.base.match.SelectorRuleMatchObservation.CacheResolution;
+import org.apache.shenyu.plugin.base.match.SelectorRuleMatchObservation.Decision;
+import org.apache.shenyu.plugin.base.match.SelectorRuleMatchObserver;
+import org.apache.shenyu.plugin.base.match.SelectorRuleMatchObserverHolder;
+import org.apache.shenyu.plugin.base.utils.ResponseCachePolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
 import java.util.Collection;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.stream.Collectors;
+import java.util.Set;
 
 /**
  * abstract shenyu plugin please extends.
@@ -60,14 +60,15 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
     private static final Logger LOG = LoggerFactory.getLogger(AbstractShenyuPlugin.class);
 
     private static final String URI_CONDITION_TYPE = "uri";
-    
-    private ShenyuTrie selectorTrie;
-    
-    private ShenyuTrie ruleTrie;
-    
+
+    private static final Set<String> PATH_ONLY_OPERATORS = Set.of("=", "equals", "contains", "startsWith", "endsWith",
+            "match", "regex", "exclude", "pathPattern", "isBlank");
+
     private ShenyuConfig.SelectorMatchCache selectorMatchConfig;
     
     private ShenyuConfig.RuleMatchCache ruleMatchConfig;
+
+    private volatile Boolean matchSortFirst;
 
     /**
      * this is Template Method child has implements your own logic.
@@ -90,82 +91,158 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
      */
     @Override
     public Mono<Void> execute(final ServerWebExchange exchange, final ShenyuPluginChain chain) {
-        initCacheConfig();
+        initMatchConfig();
         final String pluginName = named();
         PluginData pluginData = BaseDataCache.getInstance().obtainPluginData(pluginName);
         // early exit
         if (Objects.isNull(pluginData) || !pluginData.getEnabled()) {
+            reportDecision(Objects.isNull(pluginData) ? Decision.NO_PLUGIN_DATA : Decision.PLUGIN_DISABLED,
+                    null, null, false, CacheResolution.NOT_CONSULTED, CacheResolution.NOT_CONSULTED);
             return chain.execute(exchange);
         }
         final String path = getRawPath(exchange);
         List<SelectorData> selectors = BaseDataCache.getInstance().obtainSelectorData(pluginName);
         if (CollectionUtils.isEmpty(selectors)) {
+            reportDecision(Decision.NO_SELECTOR, null, null, false,
+                    CacheResolution.NOT_CONSULTED, CacheResolution.NOT_CONSULTED);
             return handleSelectorIfNull(pluginName, exchange, chain);
         }
         SelectorData selectorData = obtainSelectorDataCacheIfEnabled(path);
+        CacheResolution selectorCache = Objects.nonNull(selectorData) ? CacheResolution.POSITIVE_HIT
+                : cacheResolution(selectorMatchConfig.getCache().getEnabled());
         // handle Selector
         if (Objects.nonNull(selectorData) && StringUtils.isBlank(selectorData.getId())) {
+            reportDecision(Decision.NO_SELECTOR, null, null, false,
+                    CacheResolution.NEGATIVE_HIT, CacheResolution.NOT_CONSULTED);
             return handleSelectorIfNull(pluginName, exchange, chain);
         }
         if (Objects.isNull(selectorData)) {
-            selectorData = trieMatchSelector(exchange, pluginName, path);
+            selectorData = defaultMatchSelector(exchange, selectors, path);
             if (Objects.isNull(selectorData)) {
-                selectorData = defaultMatchSelector(exchange, selectors, path);
-                if (Objects.isNull(selectorData)) {
-                    return handleSelectorIfNull(pluginName, exchange, chain);
-                }
+                reportDecision(Decision.SELECTOR_UNMATCHED, null, null, false,
+                        selectorCache, CacheResolution.NOT_CONSULTED);
+                return handleSelectorIfNull(pluginName, exchange, chain);
             }
         }
         printLog(selectorData, pluginName);
         if (!selectorData.getContinued()) {
             // if continued， not match rules
-            return doExecute(exchange, chain, selectorData, defaultRuleData(selectorData));
+            reportDecision(Decision.SELECTOR_NOT_CONTINUED, selectorData, null, true,
+                    selectorCache, CacheResolution.NOT_CONSULTED);
+            return executeWithCachePolicy(exchange, chain, selectorData, defaultRuleData(selectorData));
         }
+        return matchRuleAndExecute(exchange, chain, pluginName, selectors, path, selectorData, selectorCache);
+    }
+
+    private Mono<Void> matchRuleAndExecute(final ServerWebExchange exchange, final ShenyuPluginChain chain,
+                                           final String pluginName, final List<SelectorData> selectors,
+                                           final String path, final SelectorData selectorData,
+                                           final CacheResolution selectorCache) {
         List<RuleData> rules = BaseDataCache.getInstance().obtainRuleData(selectorData.getId());
         if (CollectionUtils.isEmpty(rules)) {
+            reportDecision(Decision.NO_RULE, selectorData, null, false,
+                    selectorCache, CacheResolution.NOT_CONSULTED);
             return handleRuleIfNull(pluginName, exchange, chain);
         }
         if (selectorData.getType() == SelectorTypeEnum.FULL_FLOW.getCode()) {
-            //get last
-            RuleData rule = rules.get(rules.size() - 1);
+            RuleData rule = lastEnabledRule(rules);
+            if (Objects.isNull(rule)) {
+                reportDecision(Decision.FULL_FLOW_NO_ENABLED_RULE, selectorData, null, false,
+                        selectorCache, CacheResolution.NOT_CONSULTED);
+                return handleRuleIfNull(pluginName, exchange, chain);
+            }
             printLog(rule, pluginName);
-            return doExecute(exchange, chain, selectorData, rule);
+            reportDecision(Decision.FULL_FLOW_RULE, selectorData, rule, false,
+                    selectorCache, CacheResolution.NOT_CONSULTED);
+            return executeWithCachePolicy(exchange, chain, selectorData, rule);
         }
-        // lru map as L1 cache,the cache is enabled by default.
-        // if the L1 cache fails to hit, using L2 cache based on trie cache.
-        // if the L2 cache fails to hit, execute default strategy.
-        RuleData ruleData = obtainRuleDataCacheIfEnabled(path);
+        // Consult the bounded selector-scoped rule cache when it is enabled.
+        // On a cache miss, match the current rule list with the default strategy.
+        RuleData ruleData = obtainRuleDataCacheIfEnabled(selectorData.getId(), path);
+        CacheResolution ruleCache = Objects.nonNull(ruleData) ? CacheResolution.POSITIVE_HIT
+                : cacheResolution(ruleMatchConfig.getCache().getEnabled());
         if (Objects.nonNull(ruleData) && Objects.isNull(ruleData.getId())) {
+            reportDecision(Decision.NO_RULE, selectorData, null, false,
+                    selectorCache, CacheResolution.NEGATIVE_HIT);
             return handleRuleIfNull(pluginName, exchange, chain);
         }
         if (Objects.isNull(ruleData)) {
-            // L1 cache not exist data, try to get data through trie cache
-            ruleData = trieMatchRule(exchange, selectorData, path);
-            // trie cache fails to hit, execute default strategy
+            ruleData = defaultMatchRule(exchange, rules, selectorData.getId(), path);
             if (Objects.isNull(ruleData)) {
-                ruleData = defaultMatchRule(exchange, rules, path);
-                if (Objects.isNull(ruleData)) {
-                    return handleRuleIfNull(pluginName, exchange, chain);
-                }
+                reportDecision(Decision.RULE_UNMATCHED, selectorData, null, false,
+                        selectorCache, ruleCache);
+                return handleRuleIfNull(pluginName, exchange, chain);
             }
         }
         printLog(ruleData, pluginName);
-        return doExecute(exchange, chain, selectorData, ruleData);
+        reportDecision(Decision.SELECTED, selectorData, ruleData, false, selectorCache, ruleCache);
+        return executeWithCachePolicy(exchange, chain, selectorData, ruleData);
+    }
+
+    private Mono<Void> executeWithCachePolicy(final ServerWebExchange exchange, final ShenyuPluginChain chain,
+                                             final SelectorData selector, final RuleData rule) {
+        if (ResponseCachePolicy.isAuthenticationPlugin(named())) {
+            exchange.getAttributes().put(ResponseCachePolicy.BYPASS_ATTRIBUTE, true);
+        }
+        return doExecute(exchange, chain, selector, rule);
+    }
+
+    private static RuleData lastEnabledRule(final List<RuleData> rules) {
+        for (int i = rules.size() - 1; i >= 0; i--) {
+            RuleData rule = rules.get(i);
+            if (Boolean.TRUE.equals(rule.getEnabled())) {
+                return rule;
+            }
+        }
+        return null;
+    }
+
+    private static CacheResolution cacheResolution(final boolean cacheEnabled) {
+        return cacheEnabled ? CacheResolution.EVALUATED : CacheResolution.NOT_CONSULTED;
+    }
+
+    /**
+     * Report one matching decision to the registered observer, if any.
+     *
+     * <p>The summary is built only when an observer is registered, so the un-instrumented
+     * path performs a single null read and allocates nothing. The report never re-runs a
+     * predicate: it only names the branch just taken and the ids already in hand.</p>
+     *
+     * @param decision the decision reason
+     * @param selector the selected selector, or null
+     * @param rule the selected rule, or null
+     * @param defaultRule whether the rule is the synthetic default rule
+     * @param selectorCache how the selector stage resolved its cache
+     * @param ruleCache how the rule stage resolved its cache
+     */
+    private void reportDecision(final Decision decision, final SelectorData selector, final RuleData rule,
+                                final boolean defaultRule, final CacheResolution selectorCache,
+                                final CacheResolution ruleCache) {
+        SelectorRuleMatchObserver observer = SelectorRuleMatchObserverHolder.get();
+        if (Objects.isNull(observer)) {
+            return;
+        }
+        try {
+            final String ruleId = defaultRule ? Constants.DEFAULT_RULE : (Objects.isNull(rule) ? null : rule.getId());
+            observer.onMatchDecision(SelectorRuleMatchObservation.of(named(), decision,
+                    Objects.isNull(selector) ? null : selector.getId(), ruleId,
+                    defaultRule, selectorCache, ruleCache));
+        } catch (RuntimeException ignored) {
+            // a broken observer must never influence the request outcome
+        }
     }
     
     protected String getRawPath(final ServerWebExchange exchange) {
-        return exchange.getRequest().getURI().getRawPath();
+        return RequestUrlUtils.getRewrittenRawPath(exchange);
     }
     
-    private void initCacheConfig() {
-        if (Objects.isNull(selectorMatchConfig) || Objects.isNull(ruleMatchConfig)) {
+    private void initMatchConfig() {
+        if (Objects.isNull(matchSortFirst) || Objects.isNull(selectorMatchConfig) || Objects.isNull(ruleMatchConfig)) {
             ShenyuConfig shenyuConfig = SpringBeanUtils.getInstance().getBean(ShenyuConfig.class);
             selectorMatchConfig = shenyuConfig.getSelectorMatchCache();
             ruleMatchConfig = shenyuConfig.getRuleMatchCache();
-        }
-        if (Objects.isNull(selectorTrie) || Objects.isNull(ruleTrie)) {
-            selectorTrie = SpringBeanUtils.getInstance().getBean(TrieCacheTypeEnum.SELECTOR.getTrieType());
-            ruleTrie = SpringBeanUtils.getInstance().getBean(TrieCacheTypeEnum.RULE.getTrieType());
+            // Publish the cache settings before other requests read the matching mode.
+            matchSortFirst = shenyuConfig.isMatchSortFirst();
         }
     }
     
@@ -173,8 +250,8 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
         return selectorMatchConfig.getCache().getEnabled() ? MatchDataCache.getInstance().obtainSelectorData(named(), path) : null;
     }
     
-    private RuleData obtainRuleDataCacheIfEnabled(final String path) {
-        return ruleMatchConfig.getCache().getEnabled() ? MatchDataCache.getInstance().obtainRuleData(named(), path) : null;
+    private RuleData obtainRuleDataCacheIfEnabled(final String selectorId, final String path) {
+        return ruleMatchConfig.getCache().getEnabled() ? MatchDataCache.getInstance().obtainRuleData(named(), selectorId, path) : null;
     }
 
     private void cacheSelectorData(final String path, final SelectorData selectorData) {
@@ -184,20 +261,21 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
         }
         int initialCapacity = selectorMatchConfig.getCache().getInitialCapacity();
         long maximumSize = selectorMatchConfig.getCache().getMaximumSize();
+        long ttl = selectorMatchConfig.getCache().getTtl();
         if (StringUtils.isBlank(selectorData.getId())) {
-            MatchDataCache.getInstance().cacheSelectorData(path, selectorData, initialCapacity, maximumSize);
+            MatchDataCache.getInstance().cacheSelectorData(path, selectorData, initialCapacity, maximumSize, ttl);
             return;
         }
         List<ConditionData> conditionList = selectorData.getConditionList();
         if (CollectionUtils.isNotEmpty(conditionList)) {
             boolean isUriCondition = conditionList.stream().allMatch(v -> URI_CONDITION_TYPE.equals(v.getParamType()));
             if (isUriCondition) {
-                MatchDataCache.getInstance().cacheSelectorData(path, selectorData, initialCapacity, maximumSize);
+                MatchDataCache.getInstance().cacheSelectorData(path, selectorData, initialCapacity, maximumSize, ttl);
             }
         }
     }
     
-    private void cacheRuleData(final String path, final RuleData ruleData) {
+    private void cacheRuleData(final String selectorId, final String path, final RuleData ruleData) {
         // if the ruleCache is disabled or rule data is null, not cache rule data.
         if (Boolean.FALSE.equals(ruleMatchConfig.getCache().getEnabled()) || Objects.isNull(ruleData)
                 || Boolean.TRUE.equals(ruleData.getMatchRestful())) {
@@ -205,15 +283,16 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
         }
         int initialCapacity = ruleMatchConfig.getCache().getInitialCapacity();
         long maximumSize = ruleMatchConfig.getCache().getMaximumSize();
+        long ttl = ruleMatchConfig.getCache().getTtl();
         if (StringUtils.isBlank(ruleData.getId())) {
-            MatchDataCache.getInstance().cacheRuleData(path, ruleData, initialCapacity, maximumSize);
+            MatchDataCache.getInstance().cacheRuleData(selectorId, path, ruleData, initialCapacity, maximumSize, ttl);
             return;
         }
         List<ConditionData> conditionList = ruleData.getConditionDataList();
         if (CollectionUtils.isNotEmpty(conditionList)) {
             boolean isUriCondition = conditionList.stream().allMatch(v -> URI_CONDITION_TYPE.equals(v.getParamType()));
             if (isUriCondition) {
-                MatchDataCache.getInstance().cacheRuleData(path, ruleData, initialCapacity, maximumSize);
+                MatchDataCache.getInstance().cacheRuleData(selectorId, path, ruleData, initialCapacity, maximumSize, ttl);
             }
         }
     }
@@ -251,32 +330,27 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
     }
 
     private Pair<Boolean, SelectorData> matchSelector(final ServerWebExchange exchange, final Collection<SelectorData> selectors) {
-        List<SelectorData> filterCollectors = selectors.stream()
-                .filter(selector -> selector.getEnabled() && filterSelector(selector, exchange))
-                .distinct()
-                .collect(Collectors.toList());
-        if (filterCollectors.size() > 1) {
-            return Pair.of(Boolean.FALSE, manyMatchSelector(filterCollectors));
-        } else {
-            return Pair.of(Boolean.TRUE, filterCollectors.stream().findFirst().orElse(null));
+        final boolean sortFirst = Boolean.TRUE.equals(matchSortFirst);
+        SelectorData best = null;
+        int bestSpecificity = -1;
+        boolean unique = true;
+        for (SelectorData selector : selectors) {
+            if (!selector.getEnabled() || !filterSelector(selector, exchange)) {
+                continue;
+            }
+            if (Objects.nonNull(best)) {
+                if (best.equals(selector)) {
+                    continue;
+                }
+                unique = false;
+            }
+            int specificity = MatchModeEnum.match(selector.getMatchMode(), MatchModeEnum.AND) ? CollectionUtils.size(selector.getConditionList()) : 0;
+            if (Objects.isNull(best) || outranks(sortFirst, selector, specificity, best, bestSpecificity)) {
+                best = selector;
+                bestSpecificity = specificity;
+            }
         }
-    }
-
-    private SelectorData manyMatchSelector(final List<SelectorData> filterCollectors) {
-        //What needs to be dealt with here is the and condition. If the number of and conditions is the same and is matched at the same time,
-        // it will be sorted by the sort field.
-        Map<Integer, List<Pair<Integer, SelectorData>>> collect =
-                filterCollectors.stream().map(selector -> {
-                    boolean match = MatchModeEnum.match(selector.getMatchMode(), MatchModeEnum.AND);
-                    int sort = 0;
-                    if (match) {
-                        sort = selector.getConditionList().size();
-                    }
-                    return Pair.of(sort, selector);
-                }).collect(Collectors.groupingBy(Pair::getLeft));
-        Integer max = Collections.max(collect.keySet());
-        List<Pair<Integer, SelectorData>> pairs = collect.get(max);
-        return pairs.stream().map(Pair::getRight).min(Comparator.comparing(SelectorData::getSort)).orElse(null);
+        return Pair.of(unique, best);
     }
 
     private Boolean filterSelector(final SelectorData selector, final ServerWebExchange exchange) {
@@ -290,106 +364,58 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
     }
 
     private Pair<Boolean, RuleData> matchRule(final ServerWebExchange exchange, final Collection<RuleData> rules) {
-        List<RuleData> filterRuleData = rules.stream()
-                .filter(rule -> filterRule(rule, exchange))
-                .distinct()
-                .collect(Collectors.toList());
-        if (filterRuleData.size() > 1) {
-            return Pair.of(Boolean.FALSE, manyMatchRule(filterRuleData));
-        } else {
-            return Pair.of(Boolean.TRUE, filterRuleData.stream().findFirst().orElse(null));
+        final boolean sortFirst = Boolean.TRUE.equals(matchSortFirst);
+        RuleData best = null;
+        int bestSpecificity = -1;
+        boolean unique = true;
+        for (RuleData rule : rules) {
+            if (!filterRule(rule, exchange)) {
+                continue;
+            }
+            if (Objects.nonNull(best)) {
+                if (best.equals(rule)) {
+                    continue;
+                }
+                unique = false;
+            }
+            int specificity = MatchModeEnum.match(rule.getMatchMode(), MatchModeEnum.AND) ? CollectionUtils.size(rule.getConditionDataList()) : 0;
+            if (Objects.isNull(best) || outranks(sortFirst, rule, specificity, best, bestSpecificity)) {
+                best = rule;
+                bestSpecificity = specificity;
+            }
         }
+        return Pair.of(unique, best);
     }
 
-    private RuleData manyMatchRule(final List<RuleData> filterRuleData) {
-        Map<Integer, List<Pair<Integer, RuleData>>> collect =
-                filterRuleData.stream().map(rule -> {
-                    boolean match = MatchModeEnum.match(rule.getMatchMode(), MatchModeEnum.AND);
-                    int sort = 0;
-                    if (match) {
-                        sort = rule.getConditionDataList().size();
-                    }
-                    return Pair.of(sort, rule);
-                }).collect(Collectors.groupingBy(Pair::getLeft));
-        Integer max = Collections.max(collect.keySet());
-        List<Pair<Integer, RuleData>> pairs = collect.get(max);
-        return pairs.stream().map(Pair::getRight).min(Comparator.comparing(RuleData::getSort)).orElse(null);
+    private static boolean outranks(final boolean sortFirst, final BaseData candidate, final int specificity, final BaseData best, final int bestSpecificity) {
+        if (sortFirst) {
+            int sortOrder = Integer.compare(candidate.getSort(), best.getSort());
+            return sortOrder < 0 || sortOrder == 0 && specificity > bestSpecificity;
+        }
+        return specificity > bestSpecificity || specificity == bestSpecificity && candidate.getSort() < best.getSort();
     }
 
     private Boolean filterRule(final RuleData ruleData, final ServerWebExchange exchange) {
         return ruleData.getEnabled() && MatchStrategyFactory.match(ruleData.getMatchMode(), ruleData.getConditionDataList(), exchange);
     }
     
-    private SelectorData trieMatchSelector(final ServerWebExchange exchange, final String pluginName, final String path) {
-        if (!selectorMatchConfig.getTrie().getEnabled()) {
-            return null;
-        }
-        SelectorData selectorData = null;
-        ShenyuTrieNode shenyuTrieNode = selectorTrie.match(path, pluginName);
-        if (Objects.nonNull(shenyuTrieNode)) {
-            LogUtils.info(LOG, "{} selector match path from shenyu trie, path:{}", pluginName, path);
-            List<?> collection = shenyuTrieNode.getPathCache().get(pluginName);
-            if (CollectionUtils.isNotEmpty(collection)) {
-                Pair<Boolean, SelectorData> selectorDataPair;
-                if (collection.size() > 1) {
-                    selectorDataPair = matchSelector(exchange, ListUtil.castList(collection, SelectorData.class::cast));
-                } else {
-                    Object selectorObj = collection.stream().findFirst().orElse(null);
-                    SelectorData selector = Objects.nonNull(selectorObj) ? (SelectorData) selectorObj : null;
-                    boolean cached = Objects.nonNull(selector) && selector.getConditionList().stream().allMatch(condition -> URI_CONDITION_TYPE.equals(condition.getParamType()));
-                    selectorDataPair = Pair.of(cached, selector);
-                }
-                selectorData = selectorDataPair.getRight();
-                if (selectorDataPair.getLeft() && Objects.nonNull(selectorData)) {
-                    cacheSelectorData(path, selectorData);
-                }
-            }
-        }
-        return selectorData;
-    }
-    
-    private RuleData trieMatchRule(final ServerWebExchange exchange, final SelectorData selectorData, final String path) {
-        if (!ruleMatchConfig.getTrie().getEnabled()) {
-            return null;
-        }
-        RuleData ruleData = null;
-        ShenyuTrieNode shenyuTrieNode = ruleTrie.match(path, selectorData.getId());
-        if (Objects.nonNull(shenyuTrieNode)) {
-            LogUtils.info(LOG, "{} rule match path from shenyu trie", named());
-            List<?> collection = shenyuTrieNode.getPathCache().get(selectorData.getId());
-            if (CollectionUtils.isNotEmpty(collection)) {
-                Pair<Boolean, RuleData> ruleDataPair;
-                if (collection.size() > 1) {
-                    ruleDataPair = matchRule(exchange, ListUtil.castList(collection, RuleData.class::cast));
-                } else {
-                    Object ruleObj = collection.stream().findFirst().orElse(null);
-                    RuleData rule = Objects.nonNull(ruleObj) ? (RuleData) ruleObj : null;
-                    boolean cached = Objects.nonNull(rule) && rule.getConditionDataList().stream().allMatch(condition -> URI_CONDITION_TYPE.equals(condition.getParamType()));
-                    ruleDataPair = Pair.of(cached, rule);
-                }
-                ruleData = ruleDataPair.getRight();
-                if (ruleDataPair.getLeft() && Objects.nonNull(ruleData)) {
-                    // exist only one rule data, cache rule
-                    cacheRuleData(path, ruleData);
-                }
-            }
-        }
-        return ruleData;
-    }
-    
     private SelectorData defaultMatchSelector(final ServerWebExchange exchange, final List<SelectorData> selectors, final String path) {
         Pair<Boolean, SelectorData> matchSelectorPair = matchSelector(exchange, selectors);
         SelectorData selectorData = matchSelectorPair.getRight();
+        if (Boolean.FALSE.equals(selectorMatchConfig.getCache().getEnabled())) {
+            return selectorData;
+        }
         if (Objects.nonNull(selectorData)) {
-            LogUtils.info(LOG, "{} selector match success from default strategy", named());
             // cache selector data
-            if (matchSelectorPair.getLeft()) {
+            if (matchSelectorPair.getLeft() && selectors.stream().filter(SelectorData::getEnabled)
+                    .allMatch(selector -> !Boolean.TRUE.equals(selector.getMatchRestful()) && pathOnlyConditions(selector.getConditionList()))) {
                 cacheSelectorData(path, selectorData);
             }
             return selectorData;
         } else {
-            // if not match selector, cache empty selector data.
-            if (matchSelectorPair.getLeft()) {
+            // A negative entry is keyed by (plugin, path), so it is only sound when every
+            // enabled candidate is decided by the path.
+            if (matchSelectorPair.getLeft() && pathOnlySelectorSet(selectors)) {
                 SelectorData emptySelectorData = SelectorData.builder().pluginName(named()).build();
                 cacheSelectorData(path, emptySelectorData);
             }
@@ -397,26 +423,62 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
         }
     }
     
-    private RuleData defaultMatchRule(final ServerWebExchange exchange, final List<RuleData> rules, final String path) {
+    private RuleData defaultMatchRule(final ServerWebExchange exchange, final List<RuleData> rules, final String selectorId, final String path) {
         Pair<Boolean, RuleData> matchRulePair = matchRule(exchange, rules);
         RuleData ruleData = matchRulePair.getRight();
+        if (Boolean.FALSE.equals(ruleMatchConfig.getCache().getEnabled())) {
+            return ruleData;
+        }
         if (Objects.nonNull(ruleData)) {
-            LOG.info("{} rule match path from default strategy", named());
             // cache rule data
-            if (matchRulePair.getLeft()) {
-                cacheRuleData(path, ruleData);
+            if (matchRulePair.getLeft() && rules.stream().filter(RuleData::getEnabled)
+                    .allMatch(rule -> !Boolean.TRUE.equals(rule.getMatchRestful()) && pathOnlyConditions(rule.getConditionDataList()))) {
+                cacheRuleData(selectorId, path, ruleData);
             }
             return ruleData;
         } else {
-            // if not match rule, cache empty rule data.
-            if (matchRulePair.getLeft()) {
-                RuleData emptyRuleData = RuleData.builder().pluginName(named()).build();
-                cacheRuleData(path, emptyRuleData);
+            // Selector identity is in the key; all rule candidates must still be path-only.
+            if (matchRulePair.getLeft() && pathOnlyRuleSet(rules)) {
+                RuleData emptyRuleData = RuleData.builder().pluginName(named()).selectorId(selectorId).build();
+                cacheRuleData(selectorId, path, emptyRuleData);
             }
             return null;
         }
     }
     
+    private boolean pathOnlyConditions(final List<ConditionData> conditions) {
+        // A path cache hit skips the entire candidate set, including candidates that did not
+        // match the warming request but could win for different request attributes.
+        // Time predicates and unknown SPI operators can depend on state outside the URI.
+        return CollectionUtils.isNotEmpty(conditions) && conditions.stream().allMatch(condition -> Objects.nonNull(condition)
+                && URI_CONDITION_TYPE.equals(condition.getParamType()) && Objects.nonNull(condition.getOperator())
+                && PATH_ONLY_OPERATORS.contains(condition.getOperator()));
+    }
+
+    private boolean pathOnlySelectorSet(final List<SelectorData> selectors) {
+        for (SelectorData selector : selectors) {
+            if (!Boolean.TRUE.equals(selector.getEnabled())) {
+                continue;
+            }
+            if (Boolean.TRUE.equals(selector.getMatchRestful()) || !pathOnlyConditions(selector.getConditionList())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean pathOnlyRuleSet(final List<RuleData> rules) {
+        for (RuleData rule : rules) {
+            if (!Boolean.TRUE.equals(rule.getEnabled())) {
+                continue;
+            }
+            if (Boolean.TRUE.equals(rule.getMatchRestful()) || !pathOnlyConditions(rule.getConditionDataList())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * print selector log.
      * please don't delete this method or refactor {@linkplain org.apache.shenyu.plugin.base.AbstractShenyuPlugin#printLog}
@@ -438,7 +500,7 @@ public abstract class AbstractShenyuPlugin implements ShenyuPlugin {
      * @param pluginName plugin name
      */
     private void printLog(final RuleData ruleData, final String pluginName) {
-        if (ruleData.getLoged()) {
+        if (Boolean.TRUE.equals(ruleData.getLogged())) {
             LOG.info("{} rule success match , rule name :{}", pluginName, ruleData.getName());
         }
     }

@@ -47,6 +47,13 @@ import java.util.Optional;
 public class HttpClientProperties {
 
     /**
+     * The provider name historically used by the shared default pool. Pool-group names
+     * must be explicit and must not reuse this name, so an omitted group name cannot
+     * silently alias the default pool.
+     */
+    public static final String DEFAULT_POOL_NAME = "shenyu-proxy";
+
+    /**
      * the http client strategy.
      */
     private String strategy;
@@ -57,7 +64,9 @@ public class HttpClientProperties {
     private Integer connectTimeout = 45000;
 
     /**
-     * The response timeout.
+     * Maximum interval in milliseconds between response reads, including body chunks; default 3s.
+     * Non-positive values disable this response deadline, not independently installed read-timeout handlers.
+     * Slow SSE/streaming responses may also require disabling readTimeout and adjusting route/caller deadlines.
      */
     private Long responseTimeout = 3000L;
 
@@ -77,7 +86,8 @@ public class HttpClientProperties {
     private Integer allIdleTime = 3000;
 
     /**
-     * readTimeout, the default is 3s.
+     * Connection read-timeout handler interval in milliseconds, default 3s; non-positive values disable the handler.
+     * When installed, this handler operates independently of responseTimeout.
      */
     private Integer readTimeout = 3000;
 
@@ -90,6 +100,16 @@ public class HttpClientProperties {
      * Pool configuration for Netty HttpClient.
      */
     private Pool pool = new Pool();
+
+    /**
+     * Named upstream connection-pool groups for workload isolation. The list is bounded
+     * to {@code HttpClientFactory.MAX_POOL_GROUPS}, read only at gateway startup and never
+     * derived from request data; an empty list keeps the single shared default pool.
+     * Every group must have an explicit unique name (not {@link #DEFAULT_POOL_NAME}), use
+     * the {@code FIXED} pool type, and configure a positive connection bound and a
+     * positive-or-omitted pending-acquire bound. Group definitions are restart-only.
+     */
+    private List<Pool> poolGroups = new ArrayList<>();
 
     /**
      * ThreadPool configuration for Netty HttpClient.
@@ -112,9 +132,9 @@ public class HttpClientProperties {
     private boolean wiretap;
 
     /**
-     * set to false, fix java.io.IOException: Connection reset by peer, see https://github.com/reactor/reactor-netty/issues/388.
+     * Whether persistent HTTP connections are enabled.
      */
-    private boolean keepAlive;
+    private boolean keepAlive = true;
 
     /**
      * body max memory size, unit mb.
@@ -274,6 +294,24 @@ public class HttpClientProperties {
     public Pool getPool() {
         return pool;
     }
+
+    /**
+     * Gets the named upstream pool groups.
+     *
+     * @return the pool groups
+     */
+    public List<Pool> getPoolGroups() {
+        return poolGroups;
+    }
+
+    /**
+     * Sets the named upstream pool groups.
+     *
+     * @param poolGroups the pool groups
+     */
+    public void setPoolGroups(final List<Pool> poolGroups) {
+        this.poolGroups = poolGroups;
+    }
     
     /**
      * Sets pool.
@@ -396,14 +434,16 @@ public class HttpClientProperties {
     public static class Pool {
 
         /**
-         * Type of pool for HttpClient to use, defaults to ELASTIC.
+         * Type of pool for HttpClient to use, defaults to FIXED. Named pool groups
+         * accept only FIXED so each group has a finite connection bound.
          */
-        private PoolType type = PoolType.ELASTIC;
+        private PoolType type = PoolType.FIXED;
 
         /**
-         * The channel pool map name, defaults to proxy.
+         * The channel pool map name, defaults to shenyu-proxy. A pool group must set an
+         * explicit unique name different from {@link HttpClientProperties#DEFAULT_POOL_NAME}.
          */
-        private String name = "shenyu-proxy";
+        private String name = DEFAULT_POOL_NAME;
 
         /**
          * Only for type FIXED, the maximum number of connections before starting pending
@@ -412,9 +452,17 @@ public class HttpClientProperties {
         private Integer maxConnections = ConnectionProvider.DEFAULT_POOL_MAX_CONNECTIONS;
 
         /**
-         * Only for type FIXED, the maximum time in millis to wait for aquiring.
+         * Only for type FIXED, the maximum time in millis to wait for acquiring, defaults to 3 seconds.
          */
-        private Long acquireTimeout = ConnectionProvider.DEFAULT_POOL_ACQUIRE_TIMEOUT;
+        private Long acquireTimeout = 3000L;
+
+        /**
+         * The maximum number of registered requests for acquire to keep in a pending queue.
+         * When not specified (null), Reactor Netty defaults to 2 * maxConnections.
+         * Set to a positive integer to explicitly bound the queue, or -1 for unbounded.
+         * Pool groups reject -1 and 0; only the shared default pool may be unbounded.
+         */
+        private Integer maxPendingAcquires;
 
         /**
          * Time in millis after which the channel will be closed,
@@ -434,6 +482,9 @@ public class HttpClientProperties {
         
         /**
          * Enables channel pools metrics to be collected and registered in Micrometer.
+         * Set to true on each pool group to publish its bounded provider meters; the
+         * gateway distribution carries micrometer-core through actuator, while a lean
+         * classpath without it leaves this a no-op.
          */
         private Boolean metrics = Boolean.FALSE;
 
@@ -580,6 +631,44 @@ public class HttpClientProperties {
         public Boolean getMetrics() {
             return metrics;
         }
+
+        /**
+         * Gets max pending acquires.
+         *
+         * @return the max pending acquires
+         */
+        public Integer getMaxPendingAcquires() {
+            return maxPendingAcquires;
+        }
+
+        /**
+         * Sets max pending acquires.
+         *
+         * @param maxPendingAcquires the max pending acquires
+         */
+        public void setMaxPendingAcquires(final Integer maxPendingAcquires) {
+            this.maxPendingAcquires = maxPendingAcquires;
+        }
+
+        /**
+         * Gets pending acquire max count.
+         * Alias of {@link #getMaxPendingAcquires()}.
+         *
+         * @return the pending acquire max count
+         */
+        public Integer getPendingAcquireMaxCount() {
+            return maxPendingAcquires;
+        }
+
+        /**
+         * Sets pending acquire max count.
+         * Alias of {@link #setMaxPendingAcquires(Integer)}; when both are configured, the last one bound wins.
+         *
+         * @param pendingAcquireMaxCount the pending acquire max count
+         */
+        public void setPendingAcquireMaxCount(final Integer pendingAcquireMaxCount) {
+            this.maxPendingAcquires = pendingAcquireMaxCount;
+        }
         
         /**
          * The enum Pool type.
@@ -587,7 +676,8 @@ public class HttpClientProperties {
         public enum PoolType {
     
             /**
-             * Elastic pool type.
+             * Compatibility name for a pool with the same finite limits as FIXED.
+             * Prefer FIXED for new configuration; ELASTIC no longer implies unbounded capacity.
              */
             ELASTIC,
     

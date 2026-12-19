@@ -17,9 +17,7 @@
 
 package org.apache.shenyu.plugin.wasm.api;
 
-import io.github.kawamuray.wasmtime.Extern;
-import io.github.kawamuray.wasmtime.WasmFunctions;
-import io.github.kawamuray.wasmtime.WasmValType;
+import com.dylibso.chicory.runtime.ExportFunction;
 import org.apache.shenyu.plugin.api.ShenyuPlugin;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
 import org.apache.shenyu.plugin.api.result.ShenyuResultEnum;
@@ -31,6 +29,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,7 +40,6 @@ import java.util.concurrent.ConcurrentHashMap;
  * /{@link #skipExcept}/{@link #skipExceptHttpLike}.
  *
  * @see org.apache.shenyu.plugin.api.ShenyuPlugin
- * @see io.github.kawamuray.wasmtime.WasmValType
  * @see WasmLoader
  */
 public abstract class AbstractWasmPlugin extends WasmLoader implements ShenyuPlugin {
@@ -58,6 +56,13 @@ public abstract class AbstractWasmPlugin extends WasmLoader implements ShenyuPlu
     
     @Override
     public Mono<Void> execute(final ServerWebExchange exchange, final ShenyuPluginChain chain) {
+        if (hasExecutionDeadline()) {
+            return Mono.defer(() -> executeWasm(exchange, chain)).subscribeOn(Schedulers.boundedElastic());
+        }
+        return executeWasm(exchange, chain);
+    }
+
+    private Mono<Void> executeWasm(final ServerWebExchange exchange, final ShenyuPluginChain chain) {
         return super.getWasmExtern(EXECUTE_METHOD_NAME).map(execute -> {
             final Long argumentId = callWASI(exchange, chain, execute);
             return doExecute(exchange, chain, argumentId);
@@ -78,16 +83,18 @@ public abstract class AbstractWasmPlugin extends WasmLoader implements ShenyuPlu
      * @return {@code Mono<Void>} to indicate when request handling is complete
      */
     protected abstract Mono<Void> doExecute(ServerWebExchange exchange, ShenyuPluginChain chain, Long argumentId);
-    
-    private Long callWASI(final ServerWebExchange exchange, final ShenyuPluginChain chain, final Extern execute) {
+
+    private Long callWASI(final ServerWebExchange exchange, final ShenyuPluginChain chain, final ExportFunction execute) {
         // WASI cannot easily pass Java objects like JNI, here we pass Long as arg
         // then we can get the argument by Long
         final Long argumentId = getArgumentId(exchange, chain);
         ARGUMENTS.put(argumentId, new Argument(exchange, chain));
         // call WASI function
-        WasmFunctions.consumer(super.getStore(), execute.func(), WasmValType.I64)
-                .accept(argumentId);
-        ARGUMENTS.remove(argumentId);
+        try {
+            execute.apply(argumentId);
+        } finally {
+            ARGUMENTS.remove(argumentId);
+        }
         return argumentId;
     }
     

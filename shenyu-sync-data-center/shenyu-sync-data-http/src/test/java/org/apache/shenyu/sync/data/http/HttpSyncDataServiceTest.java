@@ -19,9 +19,13 @@ package org.apache.shenyu.sync.data.http;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.extension.responsetemplating.ResponseTemplateTransformer;
+import com.github.tomakehurst.wiremock.stubbing.StubMapping;
 import org.apache.shenyu.common.config.ShenyuConfig;
+import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.constant.HttpConstants;
 import org.apache.shenyu.common.dto.ConfigData;
+import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.enums.ConfigGroupEnum;
 import org.apache.shenyu.common.exception.CommonErrorCode;
@@ -33,10 +37,14 @@ import org.apache.shenyu.sync.data.api.ProxySelectorDataSubscriber;
 import org.apache.shenyu.sync.data.api.DiscoveryUpstreamDataSubscriber;
 import org.apache.shenyu.sync.data.api.AiProxyApiKeyDataSubscriber;
 import org.apache.shenyu.sync.data.http.config.HttpConfig;
+import org.apache.shenyu.sync.data.http.refresh.AbstractDataRefresh;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -46,6 +54,7 @@ import okhttp3.OkHttpClient;
 import wiremock.org.apache.hc.core5.http.ContentType;
 import wiremock.org.apache.hc.core5.http.HttpHeaders;
 
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
@@ -54,10 +63,17 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
+import static com.github.tomakehurst.wiremock.client.WireMock.absent;
+import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
+import static com.github.tomakehurst.wiremock.client.WireMock.moreThanOrExactly;
 import static com.github.tomakehurst.wiremock.client.WireMock.post;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.options;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.atLeastOnce;
@@ -90,12 +106,14 @@ public final class HttpSyncDataServiceTest {
 
     @BeforeEach
     public void before() {
+        Map<?, ?> groupCache = (Map<?, ?>) ReflectionTestUtils.getField(AbstractDataRefresh.class, "GROUP_CACHE");
+        Objects.requireNonNull(groupCache).clear();
         this.wireMockServer = new WireMockServer(
                 options()
                         .extensions(mock(ResponseTemplateTransformer.class))
                         .dynamicPort());
         this.wireMockServer.start();
-        wireMockServer.stubFor(get(urlPathEqualTo("/platform/login"))
+        wireMockServer.stubFor(post(urlPathEqualTo("/platform/login"))
                 .willReturn(aResponse()
                         .withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString())
                         .withBody(this.mockLoginResponseJson())
@@ -113,8 +131,11 @@ public final class HttpSyncDataServiceTest {
                         .withBody(this.mockConfigsListenResponseJson())
                         .withStatus(200))
         );
+    }
 
+    private void startService(final boolean compact) {
         HttpConfig httpConfig = new HttpConfig();
+        httpConfig.setCompactDiscoveryPayload(compact);
         httpConfig.setUrl(this.getMockServerUrl());
         // set http connection timeout
         httpConfig.setConnectionTimeout(3000);
@@ -152,16 +173,83 @@ public final class HttpSyncDataServiceTest {
         }
         AtomicBoolean running = (AtomicBoolean) ReflectionTestUtils.getField(httpSyncDataService, "RUNNING");
         assertFalse(Objects.requireNonNull(running).get());
+        wireMockServer.stop();
     }
 
-    @Test
-    public void test() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testFetchFromLegacyAdmin(final boolean compact) {
+        startService(compact);
+        wireMockServer.verify(moreThanOrExactly(1), getRequestedFor(urlPathEqualTo("/configs/fetch"))
+                .withHeader(Constants.X_SHENYU_DISCOVERY_PAYLOAD, compact ? equalTo(Constants.COMPACT_DISCOVERY_PAYLOAD_V1) : absent()));
         AtomicBoolean running = (AtomicBoolean) ReflectionTestUtils.getField(httpSyncDataService, "RUNNING");
         assertTrue(Objects.requireNonNull(running).get());
 
         verify(pluginDataSubscriber, atLeastOnce()).refreshPluginDataAll();
         verify(metaDataSubscriber, atLeastOnce()).refresh();
         verify(authDataSubscriber, atLeastOnce()).refresh();
+        verify(proxySelectorDataSubscriber, atLeastOnce()).refresh();
+    }
+
+    @Test
+    public void testNegotiatedDiscoverySnapshotReachesSubscriber() {
+        String response = """
+                {"code":200,"data":{"DISCOVER_UPSTREAM":{"md5":"snapshot","lastModifyTime":41,"data":[
+                  {"namespaceId":"test","pluginName":"divide","selectorId":"selector","selectorName":"orders","upstreamDataList":[
+                    {"protocol":"http://","url":"orders.test:8080","status":1,"weight":7,
+                     "props":"{\\"zone\\":\\"east\\"}","dateCreated":"2026-01-02 10:20:30"}]}]}}}
+                """;
+        wireMockServer.stubFor(get(urlPathEqualTo("/configs/fetch")).atPriority(1)
+                .withQueryParam("groupKeys", equalTo(ConfigGroupEnum.DISCOVER_UPSTREAM.name()))
+                .withHeader(Constants.X_SHENYU_DISCOVERY_PAYLOAD, equalTo(Constants.COMPACT_DISCOVERY_PAYLOAD_V1))
+                .willReturn(aResponse().withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString()).withBody(response)));
+
+        startService(true);
+
+        ArgumentCaptor<DiscoverySyncData> event = ArgumentCaptor.forClass(DiscoverySyncData.class);
+        verify(discoveryUpstreamDataSubscriber).onSubscribe(event.capture());
+        DiscoverySyncData discovery = event.getValue();
+        assertEquals("test", discovery.getNamespaceId());
+        assertEquals("divide", discovery.getPluginName());
+        assertEquals("selector", discovery.getSelectorId());
+        assertEquals("orders", discovery.getSelectorName());
+        assertEquals(1, discovery.getUpstreamDataList().size());
+        DiscoveryUpstreamData upstream = discovery.getUpstreamDataList().get(0);
+        assertEquals("orders.test:8080", upstream.getUrl());
+        assertEquals(7, upstream.getWeight());
+        assertEquals("http://", upstream.getProtocol());
+        assertEquals("{\"zone\":\"east\"}", upstream.getProps());
+        assertEquals(Timestamp.valueOf("2026-01-02 10:20:30"), upstream.getDateCreated());
+    }
+
+    @Test
+    public void testDoLongPollingIgnoresResponseWithoutData() {
+        startService(false);
+        httpSyncDataService.close();
+        assertAll(
+                () -> assertLongPollingResponseIgnored("{\"code\":500,\"message\":\"error\"}"),
+                () -> assertLongPollingResponseIgnored("{\"data\":null}"),
+                () -> assertLongPollingResponseIgnored("null"),
+                () -> assertLongPollingResponseIgnored("")
+        );
+    }
+
+    private void assertLongPollingResponseIgnored(final String responseBody) {
+        StubMapping stubMapping = wireMockServer.stubFor(post(urlPathEqualTo("/configs/listener"))
+                .atPriority(1)
+                .willReturn(aResponse()
+                        .withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString())
+                        .withBody(responseBody)
+                        .withStatus(200))
+        );
+
+        try {
+            assertDoesNotThrow(() -> {
+                ReflectionTestUtils.invokeMethod(httpSyncDataService, "doLongPolling", getMockServerUrl());
+            });
+        } finally {
+            wireMockServer.removeStub(stubMapping);
+        }
     }
 
     private String getMockServerUrl() {
@@ -193,6 +281,7 @@ public final class HttpSyncDataServiceTest {
         data.put(ConfigGroupEnum.APP_AUTH.name(), emptyData);
         data.put(ConfigGroupEnum.SELECTOR.name(), emptyData);
         data.put(ConfigGroupEnum.RULE.name(), emptyData);
+        data.put(ConfigGroupEnum.PROXY_SELECTOR.name(), emptyData);
         Map<String, Object> response = new HashMap<>();
         response.put("data", data);
         response.put("code", 200);

@@ -18,282 +18,238 @@
 package org.apache.shenyu.plugin.ai.proxy.enhanced;
 
 import org.apache.shenyu.common.constant.Constants;
+import org.apache.shenyu.common.dto.AgentRequestContext;
+import org.apache.shenyu.common.dto.ProxyApiKeyData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.dto.convert.rule.AiProxyHandle;
-import org.apache.shenyu.common.enums.AiModelProviderEnum;
 import org.apache.shenyu.common.enums.PluginEnum;
-import org.apache.shenyu.common.utils.JsonUtils;
+import org.apache.shenyu.common.exception.ShenyuException;
+import org.apache.shenyu.common.metrics.AiCallObserver;
+import org.apache.shenyu.common.metrics.AgentRuntimeMetrics;
+import org.apache.shenyu.common.metrics.AiRequestObservation;
 import org.apache.shenyu.plugin.ai.common.config.AiCommonConfig;
-import org.apache.shenyu.plugin.ai.common.spring.ai.registry.AiModelFactoryRegistry;
+import org.apache.shenyu.plugin.ai.common.view.AiRequestViewOperations;
 import org.apache.shenyu.plugin.ai.proxy.enhanced.cache.AiProxyApiKeyCache;
-import org.apache.shenyu.plugin.ai.proxy.enhanced.cache.ChatClientCache;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.cache.AiResponseCacheScope;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.cache.AiResponseCacheScopeResolver;
 import org.apache.shenyu.plugin.ai.proxy.enhanced.handler.AiProxyPluginHandler;
-import org.apache.shenyu.plugin.ai.proxy.enhanced.service.AiProxyConfigService;
-import org.apache.shenyu.plugin.ai.proxy.enhanced.service.AiProxyExecutorService;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.handler.AiSelectorCredentials;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.model.AiUpstreamResponse;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.service.config.AiProxyConfigService;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.service.observation.AiObservationSupport;
+import org.apache.shenyu.plugin.ai.proxy.enhanced.service.AiProxyEngine;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
-import org.apache.shenyu.plugin.api.utils.WebFluxResultUtils;
+import org.apache.shenyu.plugin.api.credential.PreparedOutboundCredential;
 import org.apache.shenyu.plugin.base.AbstractShenyuPlugin;
-import org.apache.shenyu.plugin.base.utils.CacheKeyUtils;
+import org.apache.shenyu.plugin.base.utils.AiPassthroughPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.chat.model.ChatModel;
-import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferUtils;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.web.server.ServerWebExchange;
-
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
-/** AI proxy plugin. This plugin is used to proxy requests to AI services. */
+/**
+ * Terminal AI proxy gateway boundary backed exclusively by AiProxyEngine.
+ */
 public class AiProxyPlugin extends AbstractShenyuPlugin {
 
     private static final Logger LOG = LoggerFactory.getLogger(AiProxyPlugin.class);
 
-    /**
-     * Maximum request body size: 5MB.
-     */
-    private static final long MAX_REQUEST_BODY_SIZE_BYTES = 5 * 1024 * 1024L;
+    private static final int MAX_REQUEST_BODY_SIZE_BYTES = 5 * 1024 * 1024;
 
-    private final AiModelFactoryRegistry aiModelFactoryRegistry;
+    private static final AiProxyFailureMapper FAILURE_MAPPER = new AiProxyFailureMapper();
 
     private final AiProxyConfigService aiProxyConfigService;
 
-    private final AiProxyExecutorService aiProxyExecutorService;
-
-    private final ChatClientCache chatClientCache;
+    private final AiProxyEngine aiProxyEngine;
 
     private final AiProxyPluginHandler aiProxyPluginHandler;
 
-    public AiProxyPlugin(
-            final AiModelFactoryRegistry aiModelFactoryRegistry,
-            final AiProxyConfigService aiProxyConfigService,
-            final AiProxyExecutorService aiProxyExecutorService,
-            final ChatClientCache chatClientCache,
-            final AiProxyPluginHandler aiProxyPluginHandler) {
-        this.aiModelFactoryRegistry = aiModelFactoryRegistry;
-        this.aiProxyConfigService = aiProxyConfigService;
-        this.aiProxyExecutorService = aiProxyExecutorService;
-        this.chatClientCache = chatClientCache;
-        this.aiProxyPluginHandler = aiProxyPluginHandler;
+    private final AiCallObserver observer;
+
+    private final AiResponseCacheScopeResolver cacheScopeResolver;
+
+    public AiProxyPlugin(final AiProxyConfigService aiProxyConfigService, final AiProxyEngine aiProxyEngine, final AiProxyPluginHandler aiProxyPluginHandler) {
+        this(aiProxyConfigService, aiProxyEngine, aiProxyPluginHandler, null);
     }
 
-    @Override
-    protected Mono<Void> doExecute(
-            final ServerWebExchange exchange,
-            final ShenyuPluginChain chain,
-            final SelectorData selector,
-            final RuleData rule) {
-        final AiProxyHandle selectorHandle = aiProxyPluginHandler
-                .getSelectorCachedHandle()
-                .obtainHandle(
-                        CacheKeyUtils.INST.getKey(
-                                selector.getId(), Constants.DEFAULT_RULE));
-
-        return DataBufferUtils.join(exchange.getRequest().getBody())
-                .flatMap(dataBuffer -> {
-                    // Validate actual body size after reading, not just Content-Length header
-                    final int actualSize = dataBuffer.readableByteCount();
-                    if (actualSize > MAX_REQUEST_BODY_SIZE_BYTES) {
-                        DataBufferUtils.release(dataBuffer);
-                        LOG.warn("[AiProxy] Request body size {} exceeds maximum allowed size {}", 
-                                actualSize, MAX_REQUEST_BODY_SIZE_BYTES);
-                        exchange.getResponse().setStatusCode(HttpStatus.PAYLOAD_TOO_LARGE);
-                        return exchange.getResponse().setComplete();
-                    }
-                    
-                    final String requestBody = dataBuffer.toString(StandardCharsets.UTF_8);
-                    DataBufferUtils.release(dataBuffer);
-
-                    final AiCommonConfig primaryConfig = aiProxyConfigService.resolvePrimaryConfig(selectorHandle);
-
-                    // override apiKey by proxy key if provided in header
-                    final HttpHeaders headers = exchange.getRequest().getHeaders();
-                    final String proxyApiKey = headers.getFirst(Constants.X_API_KEY);
-                    final boolean proxyEnabled = Objects.nonNull(selectorHandle)
-                            && "true".equalsIgnoreCase(String.valueOf(selectorHandle.getProxyEnabled()));
-
-                    if (proxyEnabled) {
-                        // if proxy mode enabled but header missing -> 401
-                        if (Objects.isNull(proxyApiKey) || proxyApiKey.isEmpty()) {
-                            exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
-                            return exchange.getResponse().setComplete();
-                        }
-
-                        final String realKey = AiProxyApiKeyCache.getInstance().getRealApiKey(selector.getId(),
-                                proxyApiKey);
-                        if (Objects.nonNull(realKey)) {
-                            primaryConfig.setApiKey(realKey);
-                            if (LOG.isDebugEnabled()) {
-                                LOG.debug("[AiProxy] proxy key hit, selectorId={}, key={}... (masked)",
-                                        selector.getId(), proxyApiKey.substring(0, Math.min(6, proxyApiKey.length())));
-                            }
-                            LOG.info("[AiProxy] proxy key hit, cacheSize={}", AiProxyApiKeyCache.getInstance().size());
-                        } else {
-                            // shenyu proxy api key is invalid
-                            LOG.warn("[AiProxy] proxy key invalid, key={}... (masked), selectorId={}",
-                                    proxyApiKey.substring(0, Math.min(6, proxyApiKey.length())), selector.getId());
-                            exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
-                            return exchange.getResponse().setComplete();
-                        }
-                    }
-
-                    if (Boolean.TRUE.equals(primaryConfig.getStream())) {
-                        return handleStreamRequest(exchange, selector, requestBody, primaryConfig, selectorHandle);
-                    }
-                    return handleNonStreamRequest(exchange, selector, requestBody, primaryConfig, selectorHandle);
-                });
-    }
-
-    private Mono<Void> handleStreamRequest(
-            final ServerWebExchange exchange,
-            final SelectorData selector,
-            final String requestBody,
-            final AiCommonConfig primaryConfig,
-            final AiProxyHandle selectorHandle) {
-        final ChatClient mainClient = createMainChatClient(selector.getId(), primaryConfig);
-        final String prompt = aiProxyConfigService.extractPrompt(requestBody);
-        final Optional<ChatClient> fallbackClient = resolveFallbackClient(primaryConfig, selectorHandle,
-                selector.getId(), requestBody);
-        final ServerHttpResponse response = exchange.getResponse();
-        response.getHeaders().setContentType(MediaType.TEXT_EVENT_STREAM);
-
-        final Flux<ChatResponse> chatResponseFlux = aiProxyExecutorService.executeStream(mainClient, fallbackClient,
-                prompt);
-
-        final Flux<DataBuffer> sseFlux = chatResponseFlux.map(
-                chatResponse -> {
-                    final String json = JsonUtils.toJson(chatResponse);
-                    final String sseData = "data: " + json + "\n\n";
-                    return response.bufferFactory()
-                            .wrap(sseData.getBytes(StandardCharsets.UTF_8));
-                });
-
-        return response.writeWith(sseFlux);
-    }
-
-    private Mono<Void> handleNonStreamRequest(
-            final ServerWebExchange exchange,
-            final SelectorData selector,
-            final String requestBody,
-            final AiCommonConfig primaryConfig,
-            final AiProxyHandle selectorHandle) {
-        final ChatClient mainClient = createMainChatClient(selector.getId(), primaryConfig);
-        final String prompt = aiProxyConfigService.extractPrompt(requestBody);
-        final Optional<ChatClient> fallbackClient = resolveFallbackClient(primaryConfig, selectorHandle,
-                selector.getId(), requestBody);
-
-        return aiProxyExecutorService
-                .execute(mainClient, fallbackClient, prompt)
-                .flatMap(
-                        response -> {
-                            byte[] jsonBytes = JsonUtils.toJson(response).getBytes(StandardCharsets.UTF_8);
-                            return WebFluxResultUtils.result(exchange, jsonBytes);
-                        });
-    }
-
-    private Optional<ChatClient> resolveFallbackClient(
-            final AiCommonConfig primaryConfig,
-            final AiProxyHandle selectorHandle,
-            final String selectorId,
-            final String requestBody) {
-        return aiProxyConfigService
-                .resolveDynamicFallbackConfig(primaryConfig, requestBody)
-                .map(cfg -> {
-                    LOG.info("[AiProxy] use dynamic fallback");
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("[AiProxy] dynamic fallback config: {}", cfg);
-                    }
-                    return createDynamicFallbackClient(cfg);
-                })
-                .or(
-                        () -> aiProxyConfigService
-                                .resolveAdminFallbackConfig(primaryConfig, selectorHandle)
-                                .map(adminFallbackConfig -> {
-                                    LOG.info("[AiProxy] use admin fallback");
-                                    if (LOG.isDebugEnabled()) {
-                                        LOG.debug("[AiProxy] admin fallback config: {}", adminFallbackConfig);
-                                    }
-                                    return createAdminFallbackClient(selectorId, adminFallbackConfig);
-                                }));
+    public AiProxyPlugin(final AiProxyConfigService aiProxyConfigService, final AiProxyEngine aiProxyEngine,
+                         final AiProxyPluginHandler aiProxyPluginHandler, final AiCallObserver observer) {
+        this(aiProxyConfigService, aiProxyEngine, aiProxyPluginHandler, observer, null);
     }
 
     /**
-     * Generate cache key based on config fields excluding apiKey.
-     * This ensures cache consistency even when apiKey is updated at runtime.
+     * Create a proxy with an explicit, application-owned cache authorization adapter.
      *
-     * @param config the config
-     * @return cache key hash
+     * @param aiProxyConfigService configuration resolver
+     * @param aiProxyEngine exchange engine
+     * @param aiProxyPluginHandler synchronized configuration
+     * @param observer optional logical call observer
+     * @param cacheScopeResolver optional cache authorization adapter
      */
-    private int generateConfigCacheKey(final AiCommonConfig config) {
-        return Objects.hash(
-                config.getProvider(),
-                config.getBaseUrl(),
-                config.getModel(),
-                config.getTemperature(),
-                config.getMaxTokens(),
-                config.getStream()
-                // Explicitly exclude apiKey to avoid cache misses when apiKey changes
-        );
+    public AiProxyPlugin(final AiProxyConfigService aiProxyConfigService, final AiProxyEngine aiProxyEngine,
+                         final AiProxyPluginHandler aiProxyPluginHandler, final AiCallObserver observer,
+                         final AiResponseCacheScopeResolver cacheScopeResolver) {
+        this.aiProxyConfigService = aiProxyConfigService;
+        this.aiProxyEngine = aiProxyEngine;
+        this.aiProxyPluginHandler = aiProxyPluginHandler;
+        this.observer = observer;
+        this.cacheScopeResolver = cacheScopeResolver;
     }
 
-    private ChatClient createMainChatClient(final String selectorId, final AiCommonConfig config) {
-        final int configHash = generateConfigCacheKey(config);
-        final String cacheKey = selectorId + "|main_" + configHash;
-        return chatClientCache.computeIfAbsent(
-                cacheKey,
-                () -> {
-                    LOG.info("Creating and caching main model for selector: {}, key: {}", selectorId, cacheKey);
-                    return createChatModel(config);
-                });
+    @Override
+    protected Mono<Void> doExecute(final ServerWebExchange exchange, final ShenyuPluginChain chain, final SelectorData selector, final RuleData rule) {
+        return Mono.deferContextual(view -> {
+            AiRequestObservation inherited = view.getOrDefault(AiRequestObservation.REACTOR_KEY, null);
+            Object callback = exchange.getAttribute(AgentRuntimeMetrics.KEY);
+            AiRequestObservation observation = Objects.nonNull(inherited) ? inherited
+                    : new AiRequestObservation(observer, AiObservationSupport.context(view, selector.getId(), rule.getId()),
+                            callback instanceof AgentRuntimeMetrics metrics ? metrics : AgentRuntimeMetrics.NOOP);
+            return executeRequest(exchange, selector, rule, observation)
+                    .doOnError(error -> observation.failure(AiObservationSupport.outcome(error)))
+                    .onErrorResume(error -> handleFailure(exchange.getResponse(), error))
+                    .doFinally(signal -> {
+                        if (Objects.isNull(inherited)) {
+                            HttpStatusCode status = exchange.getResponse().getStatusCode();
+                            observation.finish(signal, Objects.isNull(status) ? null : status.value());
+                        }
+                    }).contextWrite(context -> context.put(AiRequestObservation.REACTOR_KEY, observation)
+                            .put(AgentRequestContext.REACTOR_KEY, observation.getContext()));
+        });
     }
 
-    private ChatClient createAdminFallbackClient(
-            final String selectorId, final AiCommonConfig fallbackConfig) {
-        final int configHash = generateConfigCacheKey(fallbackConfig);
-        final String fallbackCacheKey = selectorId + "|adminFallback_" + configHash;
-        return chatClientCache.computeIfAbsent(
-                fallbackCacheKey,
-                () -> {
-                    LOG.info(
-                            "Creating and caching admin fallback model for selector: {}, key: {}",
-                            selectorId, fallbackCacheKey);
-                    return createChatModel(fallbackConfig);
-                });
+    private Mono<Void> executeRequest(final ServerWebExchange exchange, final SelectorData selector, final RuleData rule, final AiRequestObservation observation) {
+        return Mono.defer(() -> {
+            final AiProxyHandle handle;
+            try {
+                handle = aiProxyPluginHandler.resolveSelectorHandle(selector);
+            } catch (IllegalArgumentException invalidConfig) {
+                exchange.getResponse().setStatusCode(HttpStatus.SERVICE_UNAVAILABLE);
+                return exchange.getResponse().setComplete();
+            }
+            if (Objects.nonNull(handle) && handle.isPassthrough()) {
+                return forwardNative(exchange, handle, observation);
+            }
+            final String realApiKey;
+            if (Objects.nonNull(handle) && "true".equalsIgnoreCase(handle.getProxyEnabled())) {
+                String proxyKey = exchange.getRequest().getHeaders().getFirst(Constants.X_API_KEY);
+                ProxyApiKeyData mapping = Objects.isNull(proxyKey) || proxyKey.isEmpty() ? null
+                        : AiProxyApiKeyCache.getInstance().getValidatedMapping(selector.getId(), proxyKey);
+                realApiKey = Objects.isNull(mapping) ? null : mapping.getRealApiKey();
+                if (Objects.isNull(realApiKey)) {
+                    exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
+                    return exchange.getResponse().setComplete();
+                }
+                observation.updateContext(observation.getContext().withApiKeyId(mapping.getId()));
+            } else {
+                realApiKey = null;
+            }
+            AiCommonConfig config = aiProxyConfigService.resolvePrimaryConfig(handle);
+            if (Objects.nonNull(realApiKey)) {
+                config.setApiKey(realApiKey);
+                ProxyApiKeyData mapping = AiProxyApiKeyCache.getInstance()
+                        .getValidatedMapping(selector.getId(), exchange.getRequest().getHeaders().getFirst(Constants.X_API_KEY));
+                if (Objects.nonNull(mapping)) {
+                    observation.updateContext(observation.getContext().withApiKeyId(mapping.getId()));
+                }
+            }
+            Supplier<Mono<Void>> forward = () -> DataBufferUtils.join(exchange.getRequest().getBody(), MAX_REQUEST_BODY_SIZE_BYTES)
+                    .switchIfEmpty(Mono.error(new ShenyuException("AI request body must not be empty")))
+                    .flatMap(buffer -> {
+                        final String body;
+                        try {
+                            body = buffer.toString(StandardCharsets.UTF_8);
+                        } finally {
+                            DataBufferUtils.release(buffer);
+                        }
+                        // the body about to be decoded is authoritative; publishing it keeps the
+                        // view generation current and makes stale consumer inspections observable
+                        AiRequestViewOperations.ensurePublished(exchange, body, PluginEnum.AI_PROXY.getName());
+                        Optional<AiCommonConfig> fallback = aiProxyConfigService.resolveDynamicFallbackConfig(config, handle, body)
+                                .or(() -> aiProxyConfigService.resolveAdminFallbackConfig(config, handle));
+                        return cacheScope(exchange, selector, rule).flatMap(scope ->
+                                aiProxyEngine.execute(body, config, fallback, response -> writeResponse(exchange.getResponse(), response, observation))
+                                        .contextWrite(context -> scope.map(value -> context.put(AiResponseCacheScope.REACTOR_KEY, value))
+                                                .orElseGet(() -> context.delete(AiResponseCacheScope.REACTOR_KEY))));
+                    });
+            if (AiSelectorCredentials.managed(handle)) {
+                return Mono.using(() -> aiProxyPluginHandler.acquireCredential(selector, handle, config),
+                        lease -> lease.apply(key -> {
+                            config.setApiKey(key);
+                            return forward.get();
+                        }), PreparedOutboundCredential.Lease::close);
+            }
+            return forward.get();
+        });
     }
 
-    private ChatClient createDynamicFallbackClient(final AiCommonConfig fallbackConfig) {
-        LOG.info("Creating non-cached dynamic fallback model.");
-        return ChatClient.builder(createChatModel(fallbackConfig)).build();
-    }
-
-    private ChatModel createChatModel(final AiCommonConfig config) {
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("Creating chat model with config: {}", config);
+    private Mono<Void> forwardNative(final ServerWebExchange exchange, final AiProxyHandle handle, final AiRequestObservation observation) {
+        if (AiPassthroughPolicy.isIncompatible(exchange)) {
+            exchange.getResponse().setStatusCode(HttpStatus.SERVICE_UNAVAILABLE);
+            return exchange.getResponse().setComplete();
         }
-        final AiModelProviderEnum provider = AiModelProviderEnum.getByName(config.getProvider());
-        if (Objects.isNull(provider)) {
-            throw new IllegalArgumentException(
-                    "Invalid AI model provider in config: " + config.getProvider());
+        AiPassthroughRequest request = AiPassthroughRequest.from(exchange.getRequest(), handle);
+        return aiProxyEngine.forwardNative(request.upstream(), exchange.getRequest().getBody(), request.protocol(), observation,
+                upstream -> writeResponse(exchange.getResponse(), upstream, observation));
+    }
+
+    private Mono<Optional<AiResponseCacheScope>> cacheScope(final ServerWebExchange exchange, final SelectorData selector, final RuleData rule) {
+        if (Objects.isNull(cacheScopeResolver) || !org.springframework.http.HttpMethod.POST.equals(exchange.getRequest().getMethod())
+                || !exchange.getRequest().getCookies().isEmpty()
+                || exchange.getRequest().getHeaders().containsKey("Cache-Control")
+                || exchange.getRequest().getHeaders().containsKey("Pragma")) {
+            return Mono.just(Optional.empty());
         }
-        final var factory = aiModelFactoryRegistry.getFactory(provider);
-        if (Objects.isNull(factory)) {
-            throw new IllegalArgumentException(
-                    "AI model factory not found for provider: " + provider.getName());
+        return Mono.defer(() -> cacheScopeResolver.resolve(exchange, selector.getId(), rule.getId()))
+                .map(scope -> Optional.of(new AiResponseCacheScope(scope.tenant(), scope.subject(), scope.accessScope(),
+                        scope.policyRevision(), scope.promptVersion(), selector.getId(), rule.getId())))
+                .defaultIfEmpty(Optional.empty());
+    }
+
+    private Mono<Void> writeResponse(final ServerHttpResponse response, final AiUpstreamResponse upstream, final AiRequestObservation observation) {
+        response.setStatusCode(HttpStatusCode.valueOf(upstream.getStatusCode()));
+        AiPassthroughRequest.copyEndToEndHeaders(upstream.getHeaders(), response.getHeaders());
+        // the response bytes cross into the downstream write path here: this is the gateway-side
+        // handover, not the moment the client receives them, which the gateway cannot observe.
+        // It is recorded when the first non-empty chunk actually enters the write path, because a
+        // response that carries no byte was never handed over.
+        Flux<DataBuffer> body = upstream.getBody()
+                .doOnNext(bytes -> {
+                    if (bytes.length > 0) {
+                        observation.downstreamFlushed();
+                    }
+                })
+                .map(bytes -> response.bufferFactory().wrap(bytes))
+                .doOnDiscard(DataBuffer.class, DataBufferUtils::release)
+                .doOnCancel(observation::downstreamDisconnected);
+        // the body subscription and the outer writing publisher terminate independently: the first
+        // one observes a peer that stopped consuming, the second one reports how the write ended,
+        // so an aborted or failed write is never inferred from a normal outer completion alone
+        return response.writeAndFlushWith(body.map(buffer -> Mono.just(buffer).doOnDiscard(DataBuffer.class, DataBufferUtils::release)))
+                .doOnCancel(observation::downstreamDisconnected)
+                .doOnError(ignored -> observation.downstreamWriteFailed());
+    }
+
+    private Mono<Void> handleFailure(final ServerHttpResponse response, final Throwable error) {
+        if (response.isCommitted()) {
+            return Mono.error(error);
         }
-        return Objects.requireNonNull(
-                factory.createAiModel(config),
-                "The AI model created by the factory must not be null");
+        AiProxyFailureResponse failureResponse = FAILURE_MAPPER.map(error);
+        LOG.warn("AI proxy failed before response commitment: {}", error.getClass().getSimpleName());
+        response.setStatusCode(failureResponse.getStatus());
+        failureResponse.getHeaders().forEach((name, values) -> response.getHeaders().put(name, values));
+        return response.setComplete();
     }
 
     @Override

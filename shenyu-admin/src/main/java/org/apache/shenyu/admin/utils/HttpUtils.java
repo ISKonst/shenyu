@@ -18,6 +18,8 @@
 package org.apache.shenyu.admin.utils;
 
 import okhttp3.Cookie;
+import okhttp3.ConnectionPool;
+import okhttp3.Dns;
 import okhttp3.CookieJar;
 import okhttp3.FormBody;
 import okhttp3.HttpUrl;
@@ -40,9 +42,12 @@ import org.apache.http.HttpStatus;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Serializable;
+import java.net.Proxy;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -62,6 +67,8 @@ public class HttpUtils {
     private static final Logger LOG = LoggerFactory.getLogger(HttpUtils.class);
 
     private static final MediaType MEDIA_TYPE_JSON = MediaType.parse("application/json; charset=utf-8");
+
+    private static final int READ_BUFFER_SIZE = 8192;
 
     private Map<String, List<Cookie>> cookieStore = new HashMap<>();
 
@@ -325,12 +332,52 @@ public class HttpUtils {
      */
     public Response requestForResponse(final String url, final Map<String, ?> form, final Map<String, String> header,
         final HTTPMethod method) throws IOException {
+        return requestForResponse(url, form, header, method, true);
+    }
+
+    /**
+     * request data with configurable redirect handling.
+     *
+     * @param url request url
+     * @param form request data
+     * @param header header
+     * @param method method
+     * @param followRedirects whether redirects should be followed
+     * @return Response
+     * @throws IOException IOException
+     */
+    public Response requestForResponse(final String url, final Map<String, ?> form, final Map<String, String> header,
+        final HTTPMethod method, final boolean followRedirects) throws IOException {
         Request.Builder requestBuilder = buildRequestBuilder(url, form, method);
         addHeader(requestBuilder, header);
         Request request = requestBuilder.build();
-        return httpClient
+        OkHttpClient client = followRedirects ? httpClient : httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build();
+        return client
             .newCall(request)
             .execute();
+    }
+
+    /**
+     * Fetch an external document using DNS returned by {@link UrlSecurityUtils#validatedDns}.
+     * The URL must be the same URL that was validated. Isolate connections from the ordinary
+     * client, bypass proxies and reject redirects so only validated destinations are used.
+     * @param url validated URL
+     * @param validatedDns pinned DNS for the validated URL
+     * @return response which the caller must close
+     * @throws IOException if the request fails
+     */
+    public Response requestForValidatedResponse(final String url, final Dns validatedDns) throws IOException {
+        OkHttpClient client = httpClient.newBuilder()
+                .dns(validatedDns)
+                .proxy(Proxy.NO_PROXY)
+                .connectionPool(new ConnectionPool(0, 1, TimeUnit.SECONDS))
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build();
+        return client.newCall(new Request.Builder().url(url).get().build()).execute();
     }
 
     /**
@@ -339,7 +386,7 @@ public class HttpUtils {
      * @param url    request url
      * @param form   request data
      * @param header header
-     * @return InputStream
+     * @return InputStream backed by the response, or null when the response is not successful or has no body
      * @throws IOException IOException
      */
     public InputStream downloadFile(final String url, final Map<String, ?> form,
@@ -348,15 +395,35 @@ public class HttpUtils {
         addHeader(requestBuilder, header);
 
         Request request = requestBuilder.build();
-        try (Response response = httpClient
+        Response response = httpClient
                 .newCall(request)
-                .execute()) {
-            if (response.isSuccessful()) {
-                ResponseBody body = response.body();
-                return Objects.isNull(body) ? null : body.byteStream();
-            }
+                .execute();
+        if (!response.isSuccessful()) {
+            response.close();
             return null;
         }
+        ResponseBody body = response.body();
+        if (Objects.isNull(body)) {
+            response.close();
+            return null;
+        }
+        InputStream bodyStream;
+        try {
+            bodyStream = body.byteStream();
+        } catch (RuntimeException ex) {
+            response.close();
+            throw ex;
+        }
+        return new FilterInputStream(bodyStream) {
+            @Override
+            public void close() throws IOException {
+                try {
+                    super.close();
+                } finally {
+                    response.close();
+                }
+            }
+        };
     }
 
     /**
@@ -438,6 +505,52 @@ public class HttpUtils {
         public String value() {
             return this.name();
         }
+    }
+
+    /**
+     * Read response body with a size limit to prevent excessive memory usage.
+     *
+     * @param responseBody the response body to read
+     * @param maxBodySize  maximum allowed body size in bytes
+     * @return the response body as a string
+     * @throws IOException              if an I/O error occurs
+     * @throws IllegalArgumentException if the body exceeds maxBodySize
+     */
+    public static String readLimitedResponseBody(final ResponseBody responseBody, final long maxBodySize) throws IOException {
+        if (Objects.isNull(responseBody)) {
+            throw new IllegalArgumentException("Response body is empty");
+        }
+        if (maxBodySize < 0) {
+            throw new IllegalArgumentException("Max response body size must not be negative");
+        }
+
+        long contentLength = responseBody.contentLength();
+        if (contentLength > maxBodySize) {
+            throw new IllegalArgumentException(String.format(
+                    "Response body exceeds maximum size of %d bytes", maxBodySize));
+        }
+
+        ByteArrayOutputStream outputStream = contentLength > 0
+                ? new ByteArrayOutputStream((int) Math.min(contentLength, Integer.MAX_VALUE))
+                : new ByteArrayOutputStream();
+        byte[] buffer = new byte[READ_BUFFER_SIZE];
+        long totalBytes = 0;
+        try (InputStream inputStream = responseBody.byteStream()) {
+            int bytesRead;
+            while ((bytesRead = inputStream.read(buffer)) != -1) {
+                totalBytes += bytesRead;
+                if (totalBytes > maxBodySize) {
+                    throw new IllegalArgumentException(String.format(
+                            "Response body exceeds maximum size of %d bytes", maxBodySize));
+                }
+                outputStream.write(buffer, 0, bytesRead);
+            }
+        }
+
+        Charset charset = Objects.isNull(responseBody.contentType())
+                ? StandardCharsets.UTF_8
+                : responseBody.contentType().charset(StandardCharsets.UTF_8);
+        return outputStream.toString(charset.name());
     }
 
     public static class HttpToolConfig {

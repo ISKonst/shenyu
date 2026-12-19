@@ -24,11 +24,13 @@ import com.google.common.collect.Lists;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.shenyu.admin.aspect.annotation.DataPermission;
 import org.apache.shenyu.admin.aspect.annotation.Pageable;
 import org.apache.shenyu.admin.discovery.DiscoveryLevel;
 import org.apache.shenyu.admin.discovery.DiscoveryProcessor;
 import org.apache.shenyu.admin.discovery.DiscoveryProcessorHolder;
+import org.apache.shenyu.admin.exception.ShenyuAdminException;
 import org.apache.shenyu.admin.listener.DataChangedEvent;
 import org.apache.shenyu.admin.mapper.DiscoveryHandlerMapper;
 import org.apache.shenyu.admin.mapper.DiscoveryMapper;
@@ -61,11 +63,16 @@ import org.apache.shenyu.admin.model.vo.DiscoveryUpstreamVO;
 import org.apache.shenyu.admin.model.vo.DiscoveryVO;
 import org.apache.shenyu.admin.model.vo.SelectorConditionVO;
 import org.apache.shenyu.admin.model.vo.SelectorVO;
+import org.apache.shenyu.admin.service.DataPermissionChecker;
 import org.apache.shenyu.admin.service.SelectorService;
 import org.apache.shenyu.admin.service.configs.ConfigsImportContext;
+import org.apache.shenyu.admin.service.fencing.RegistrationFencingGuard;
+import org.apache.shenyu.admin.service.permission.PluginDataPermissionChecker;
 import org.apache.shenyu.admin.service.publish.SelectorEventPublisher;
+import org.apache.shenyu.admin.service.support.AiPassthroughSelectorGuard;
 import org.apache.shenyu.admin.transfer.ConditionTransfer;
 import org.apache.shenyu.admin.transfer.DiscoveryTransfer;
+import org.apache.shenyu.admin.utils.DiscoveryPropsMasker;
 import org.apache.shenyu.admin.utils.SelectorUtil;
 import org.apache.shenyu.admin.utils.SessionUtil;
 import org.apache.shenyu.common.constant.AdminConstants;
@@ -90,8 +97,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -129,6 +138,14 @@ public class SelectorServiceImpl implements SelectorService {
 
     private final DiscoveryProcessorHolder discoveryProcessorHolder;
 
+    private final RegistrationFencingGuard registrationFencingGuard;
+
+    private final DataPermissionChecker dataPermissionChecker;
+
+    private final PluginDataPermissionChecker pluginDataPermissionChecker;
+
+    private final AiPassthroughSelectorGuard aiPassthroughSelectorGuard;
+
     public SelectorServiceImpl(final SelectorMapper selectorMapper,
                                final SelectorConditionMapper selectorConditionMapper,
                                final PluginMapper pluginMapper,
@@ -138,7 +155,10 @@ public class SelectorServiceImpl implements SelectorService {
                                final DiscoveryRelMapper discoveryRelMapper,
                                final DiscoveryUpstreamMapper discoveryUpstreamMapper,
                                final DiscoveryProcessorHolder discoveryProcessorHolder,
-                               final SelectorEventPublisher selectorEventPublisher) {
+                               final SelectorEventPublisher selectorEventPublisher,
+                               final DataPermissionChecker dataPermissionChecker,
+                               final RegistrationFencingGuard registrationFencingGuard,
+                               final PluginDataPermissionChecker pluginDataPermissionChecker) {
         this.selectorMapper = selectorMapper;
         this.selectorConditionMapper = selectorConditionMapper;
         this.pluginMapper = pluginMapper;
@@ -149,6 +169,10 @@ public class SelectorServiceImpl implements SelectorService {
         this.discoveryProcessorHolder = discoveryProcessorHolder;
         this.eventPublisher = eventPublisher;
         this.selectorEventPublisher = selectorEventPublisher;
+        this.dataPermissionChecker = dataPermissionChecker;
+        this.registrationFencingGuard = registrationFencingGuard;
+        this.pluginDataPermissionChecker = pluginDataPermissionChecker;
+        this.aiPassthroughSelectorGuard = new AiPassthroughSelectorGuard(pluginMapper, selectorMapper, selectorConditionMapper);
     }
 
     @Override
@@ -186,8 +210,10 @@ public class SelectorServiceImpl implements SelectorService {
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public String registerDefault(final SelectorDTO selectorDTO) {
         SelectorDO selectorDO = SelectorDO.buildSelectorDO(selectorDTO);
+        aiPassthroughSelectorGuard.validate(selectorDO, selectorDO, selectorDTO.getSelectorConditions());
         if (StringUtils.isEmpty(selectorDTO.getId())) {
             selectorMapper.insertSelective(selectorDO);
             createCondition(selectorDO.getId(), selectorDTO.getSelectorConditions());
@@ -199,12 +225,16 @@ public class SelectorServiceImpl implements SelectorService {
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public String registerDefault(final MetaDataRegisterDTO dto, final String pluginName, final String selectorHandler) {
         String contextPath = ContextPathUtils.buildContextPath(dto.getContextPath(), dto.getAppName());
         String namespaceId = StringUtils.defaultIfEmpty(dto.getNamespaceId(), SYS_DEFAULT_NAMESPACE_ID);
-        SelectorDO selectorDO = findByNameAndPluginNameAndNamespaceId(contextPath, pluginName, namespaceId);
+        // The per-plugin lock spans creation and notifications until this transaction commits.
+        Pair<PluginDO, SelectorDO> registration = lockSelector(contextPath, pluginName, namespaceId);
+        PluginDO pluginDO = registration.getLeft();
+        SelectorDO selectorDO = registration.getRight();
         if (Objects.isNull(selectorDO)) {
-            SelectorDTO selectorDTO = SelectorUtil.buildSelectorDTO(contextPath, pluginMapper.selectByName(pluginName).getId());
+            SelectorDTO selectorDTO = SelectorUtil.buildSelectorDTO(contextPath, pluginDO.getId());
             selectorDTO.setHandle(selectorHandler);
             selectorDTO.setNamespaceId(namespaceId);
             return registerDefault(selectorDTO);
@@ -221,12 +251,15 @@ public class SelectorServiceImpl implements SelectorService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public int createOrUpdate(final SelectorDTO selectorDTO) {
+        pluginDataPermissionChecker.checkCreateSelector(selectorDTO);
         return SelectorService.super.createOrUpdate(selectorDTO);
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public int create(final SelectorDTO selectorDTO) {
         SelectorDO selectorDO = SelectorDO.buildSelectorDO(selectorDTO);
+        aiPassthroughSelectorGuard.validate(selectorDO, selectorDO, selectorDTO.getSelectorConditions());
         final int selectorCount = selectorMapper.insertSelective(selectorDO);
         selectorDTO.setId(selectorDO.getId());
         createCondition(selectorDO.getId(), selectorDTO.getSelectorConditions());
@@ -239,10 +272,29 @@ public class SelectorServiceImpl implements SelectorService {
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public int update(final SelectorDTO selectorDTO) {
+        registrationFencingGuard.assertSelectorWriteAllowed(selectorDTO.getId());
         final SelectorDO before = selectorMapper.selectById(selectorDTO.getId());
+
+        if (Objects.isNull(before)) {
+            throw new ShenyuAdminException("the updated selector is not found");
+        }
+        if (!Objects.equals(before.getPluginId(), selectorDTO.getPluginId())) {
+            throw new ShenyuAdminException("the plugin of an existing selector cannot be changed");
+        }
+
         SelectorDO selectorDO = SelectorDO.buildSelectorDO(selectorDTO);
+        if (Objects.equals(before.getNamespaceId(), selectorDO.getNamespaceId())) {
+            aiPassthroughSelectorGuard.validate(selectorDO, before, selectorDTO.getSelectorConditions());
+        }
         final int selectorCount = selectorMapper.updateSelective(selectorDO);
+        if (selectorCount <= 0) {
+            // the id matches but the stored namespace differs: the update intentionally
+            // matched no rows, so the conditions and change event of this (foreign)
+            // selector must be left untouched
+            return 0;
+        }
 
         // need old data for cleaning
         List<SelectorConditionDO> beforeSelectorConditionList = selectorConditionMapper.selectByQuery(new SelectorConditionQuery(selectorDO.getId()));
@@ -254,7 +306,7 @@ public class SelectorServiceImpl implements SelectorService {
                         .paramType(selectorConditionDO.getParamType())
                         .paramValue(selectorConditionDO.getParamValue())
                         .build()).collect(Collectors.toList());
-        List<RuleConditionDTO> currentCondition = selectorDTO.getSelectorConditions().stream().map(selectorConditionDTO ->
+        List<RuleConditionDTO> currentCondition = CollectionUtils.emptyIfNull(selectorDTO.getSelectorConditions()).stream().map(selectorConditionDTO ->
                 SelectorConditionDTO.builder()
                         .selectorId(selectorConditionDTO.getSelectorId())
                         .operator(selectorConditionDTO.getOperator())
@@ -277,8 +329,29 @@ public class SelectorServiceImpl implements SelectorService {
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public int updateSelective(final SelectorDO selectorDO) {
+        registrationFencingGuard.assertSelectorWriteAllowed(selectorDO.getId());
         final SelectorDO before = selectorMapper.selectById(selectorDO.getId());
+        aiPassthroughSelectorGuard.validate(selectorDO, before, null);
+        final int updateCount = selectorMapper.updateSelective(selectorDO);
+        if (updateCount > 0) {
+            selectorEventPublisher.onUpdated(selectorDO, before);
+        }
+        return updateCount;
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public int updateSelectiveForRegistration(final SelectorDO selectorDO) {
+        // The registration transaction already owns this lock in the normal
+        // path. Re-selecting it here makes this method safe for callers that
+        // enter through another registration lifecycle operation as well.
+        final SelectorDO before = selectorMapper.selectByIdForUpdate(selectorDO.getId());
+        if (Objects.isNull(before)) {
+            return 0;
+        }
+        aiPassthroughSelectorGuard.validate(selectorDO, before, null);
         final int updateCount = selectorMapper.updateSelective(selectorDO);
         if (updateCount > 0) {
             selectorEventPublisher.onUpdated(selectorDO, before);
@@ -296,8 +369,20 @@ public class SelectorServiceImpl implements SelectorService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public int deleteByNamespaceId(final List<String> ids, final String namespaceId) {
+        pluginDataPermissionChecker.checkDeleteSelectors(ids);
+        return deleteSelectors(ids);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public int deleteForRegistration(final List<String> ids, final String namespaceId) {
+        return deleteSelectors(ids);
+    }
+
+    private int deleteSelectors(final List<String> ids) {
         final List<SelectorDO> selectors = selectorMapper.selectByIdSet(new TreeSet<>(ids));
-        List<PluginDO> pluginDOS = pluginMapper.selectByIds(ListUtil.map(selectors, SelectorDO::getPluginId));
+        List<PluginDO> pluginDOS = new ArrayList<>(pluginMapper.selectByIds(ListUtil.map(selectors, SelectorDO::getPluginId)));
+        selectors.forEach(selector -> registrationFencingGuard.assertSelectorWriteAllowed(selector.getId()));
         unbindDiscovery(selectors, pluginDOS);
         return deleteSelector(selectors, pluginDOS);
     }
@@ -308,28 +393,60 @@ public class SelectorServiceImpl implements SelectorService {
      * @param selectors selectors
      */
     private void unbindDiscovery(final List<SelectorDO> selectors, final List<PluginDO> pluginDOS) {
-        Map<String, String> pluginMap = ListUtil.toMap(pluginDOS, PluginDO::getId, PluginDO::getName);
+        Map<String, String> pluginMap = new HashMap<>(ListUtil.toMap(pluginDOS, PluginDO::getId, PluginDO::getName));
+        List<ResolvedDiscovery> resolvedDiscoveries = new ArrayList<>();
+        // Validate the whole batch before deleting any discovery rows or publishing removal events.
         for (SelectorDO selector : selectors) {
             DiscoveryHandlerDO discoveryHandlerDO = discoveryHandlerMapper.selectBySelectorId(selector.getId());
             if (Objects.isNull(discoveryHandlerDO)) {
                 continue;
             }
+            DiscoveryDO discoveryDO = discoveryMapper.selectById(discoveryHandlerDO.getDiscoveryId());
+            String pluginName = null;
+            if (Objects.nonNull(discoveryDO)) {
+                pluginName = pluginMap.get(selector.getPluginId());
+                if (StringUtils.isBlank(pluginName)) {
+                    PluginDO pluginDO = pluginMapper.selectById(selector.getPluginId());
+                    pluginName = Objects.isNull(pluginDO) ? null : pluginDO.getName();
+                }
+                if (StringUtils.isBlank(pluginName)) {
+                    pluginName = discoveryDO.getPluginName();
+                }
+                if (StringUtils.isBlank(pluginName)) {
+                    throw new ShenyuAdminException("Cannot delete selector batch: plugin name for selector " + selector.getId()
+                            + " with discovery upstream data cannot be resolved. No selectors in this batch were deleted; restore the plugin name and retry");
+                }
+                if (!Objects.equals(pluginMap.get(selector.getPluginId()), pluginName)) {
+                    // The selector deletion event also resolves plugin names from this list.
+                    pluginDOS.removeIf(plugin -> Objects.equals(plugin.getId(), selector.getPluginId()));
+                    PluginDO pluginDO = new PluginDO();
+                    pluginDO.setId(selector.getPluginId());
+                    pluginDO.setName(pluginName);
+                    pluginDOS.add(pluginDO);
+                    pluginMap.put(selector.getPluginId(), pluginName);
+                }
+            }
+            resolvedDiscoveries.add(new ResolvedDiscovery(selector, discoveryHandlerDO, discoveryDO, pluginName));
+        }
+        for (ResolvedDiscovery resolved : resolvedDiscoveries) {
+            SelectorDO selector = resolved.selector();
+            DiscoveryHandlerDO discoveryHandlerDO = resolved.handler();
             discoveryHandlerMapper.delete(discoveryHandlerDO.getId());
             discoveryRelMapper.deleteByDiscoveryHandlerId(discoveryHandlerDO.getId());
             discoveryUpstreamMapper.deleteByDiscoveryHandlerId(discoveryHandlerDO.getId());
-            DiscoveryDO discoveryDO = discoveryMapper.selectById(discoveryHandlerDO.getDiscoveryId());
+            DiscoveryDO discoveryDO = resolved.discovery();
             if (Objects.nonNull(discoveryDO)) {
                 final DiscoveryProcessor discoveryProcessor = discoveryProcessorHolder.chooseProcessor(discoveryDO.getDiscoveryType());
                 ProxySelectorDTO proxySelectorDTO = new ProxySelectorDTO();
                 proxySelectorDTO.setId(selector.getId());
                 proxySelectorDTO.setName(selector.getSelectorName());
-                proxySelectorDTO.setPluginName(pluginMap.getOrDefault(selector.getPluginId(), ""));
+                proxySelectorDTO.setPluginName(resolved.pluginName());
                 proxySelectorDTO.setNamespaceId(selector.getNamespaceId());
                 discoveryProcessor.removeProxySelector(DiscoveryTransfer.INSTANCE.mapToDTO(discoveryHandlerDO), proxySelectorDTO);
                 if (DiscoveryLevel.SELECTOR.getCode().equals(discoveryDO.getDiscoveryLevel())) {
                     discoveryProcessor.removeDiscovery(discoveryDO);
                     discoveryProcessor.removeSelectorUpstream(proxySelectorDTO);
-                    discoveryMapper.delete(discoveryDO.getId());
+                    discoveryMapper.delete(discoveryDO.getId(), discoveryDO.getNamespaceId());
                 }
             }
         }
@@ -343,14 +460,26 @@ public class SelectorServiceImpl implements SelectorService {
      */
     @Override
     public SelectorVO findById(final String id) {
+        final String namespaceId = selectorMapper.selectNamespaceIdById(id);
+        if (Objects.isNull(namespaceId)) {
+            return null;
+        }
+        // Detail reads must apply the same data scope as the paged list queries, before loading configuration.
+        dataPermissionChecker.requireSelectorReadable(id, namespaceId);
+        final SelectorDO selectorDO = selectorMapper.selectById(id);
+        if (Objects.isNull(selectorDO)) {
+            return null;
+        }
         final List<SelectorConditionVO> conditions = ListUtil.map(selectorConditionMapper.selectByQuery(new SelectorConditionQuery(id)), SelectorConditionVO::buildSelectorConditionVO);
-        SelectorVO selectorVO = SelectorVO.buildSelectorVO(selectorMapper.selectById(id), conditions);
+        SelectorVO selectorVO = SelectorVO.buildSelectorVO(selectorDO, conditions);
         DiscoveryHandlerDO discoveryHandlerDO = discoveryHandlerMapper.selectBySelectorId(id);
         if (Objects.nonNull(discoveryHandlerDO)) {
             selectorVO.setDiscoveryHandler(DiscoveryTransfer.INSTANCE.mapToVo(discoveryHandlerDO));
             String discoveryId = discoveryHandlerDO.getDiscoveryId();
             DiscoveryDO discoveryDO = discoveryMapper.selectById(discoveryId);
             DiscoveryVO discoveryVO = DiscoveryTransfer.INSTANCE.mapToVo(discoveryDO);
+            // mask registry credentials on the read boundary; mapToVo stays plaintext for export
+            discoveryVO = maskReadProps(discoveryVO);
             selectorVO.setDiscoveryVO(discoveryVO);
             List<DiscoveryUpstreamDO> discoveryUpstreamDOS = discoveryUpstreamMapper.selectByDiscoveryHandlerId(discoveryHandlerDO.getId());
             Optional.ofNullable(discoveryUpstreamDOS).ifPresent(list -> {
@@ -365,6 +494,17 @@ public class SelectorServiceImpl implements SelectorService {
     public SelectorDO findByNameAndNamespaceId(final String name, final String namespaceId) {
         List<SelectorDO> doList = selectorMapper.selectByNameAndNamespaceId(name, namespaceId);
         return CollectionUtils.isNotEmpty(doList) ? doList.get(0) : null;
+    }
+
+    /**
+     * Mask the credential values of a read response VO. The transfer mapping itself stays
+     * plaintext because the export paths share it and must carry real credentials.
+     */
+    private static DiscoveryVO maskReadProps(final DiscoveryVO discoveryVO) {
+        if (Objects.nonNull(discoveryVO)) {
+            discoveryVO.setProps(DiscoveryPropsMasker.mask(discoveryVO.getProps()));
+        }
+        return discoveryVO;
     }
 
     @Override
@@ -391,8 +531,13 @@ public class SelectorServiceImpl implements SelectorService {
 
     @Override
     public SelectorDO findByNameAndPluginNameAndNamespaceIdForUpdate(final String name, final String pluginName, final String namespaceId) {
-        PluginDO pluginDO = pluginMapper.selectByNameForUpdate(pluginName);
-        return selectorMapper.findByNameAndPluginIdAndNamespaceId(name, pluginDO.getId(), namespaceId);
+        return lockSelector(name, pluginName, namespaceId).getRight();
+    }
+
+    private Pair<PluginDO, SelectorDO> lockSelector(final String name, final String pluginName, final String namespaceId) {
+        // Lock a persistent parent even when no selector exists yet, across all Admin instances.
+        PluginDO pluginDO = Objects.requireNonNull(pluginMapper.selectByNameForUpdate(pluginName), "unknown plugin: " + pluginName);
+        return Pair.of(pluginDO, selectorMapper.findByNameAndPluginIdAndNamespaceIdForUpdate(name, pluginDO.getId(), namespaceId));
     }
 
     @Override
@@ -481,6 +626,7 @@ public class SelectorServiceImpl implements SelectorService {
         }
         StringBuilder errorMsgBuilder = new StringBuilder();
         int successCount = 0;
+        List<SelectorData> importedSelectors = new ArrayList<>();
         Map<String, List<SelectorDO>> pluginSelectorMap = selectorMapper.selectAll().stream()
                 .filter(Objects::nonNull)
                 .collect(Collectors.groupingBy(SelectorDO::getPluginId));
@@ -510,12 +656,14 @@ public class SelectorServiceImpl implements SelectorService {
                                 .append(selectorName)
                                 .append(",");
                     } else {
-                        create(selectorDTO);
-                        successCount++;
+                        if (createForImport(selectorDTO, importedSelectors) > 0) {
+                            successCount++;
+                        }
                     }
                 }
             }
         }
+        publishImportEvent(importedSelectors);
         if (StringUtils.isNotEmpty(errorMsgBuilder)) {
             errorMsgBuilder.setLength(errorMsgBuilder.length() - 1);
             return ConfigImportResult
@@ -533,9 +681,11 @@ public class SelectorServiceImpl implements SelectorService {
         Map<String, String> selectorIdMapping = context.getSelectorIdMapping();
         StringBuilder errorMsgBuilder = new StringBuilder();
         int successCount = 0;
-        Map<String, List<SelectorDO>> pluginSelectorMap = selectorMapper.selectAllByNamespaceId(namespace).stream()
+        List<SelectorData> importedSelectors = new ArrayList<>();
+        Map<String, Map<String, String>> pluginSelectorMap = selectorMapper.selectAllByNamespaceId(namespace).stream()
                 .filter(Objects::nonNull)
-                .collect(Collectors.groupingBy(SelectorDO::getPluginId));
+                .collect(Collectors.groupingBy(SelectorDO::getPluginId,
+                        Collectors.toMap(SelectorDO::getSelectorName, SelectorDO::getId, (first, second) -> first)));
 
         Map<String, List<SelectorDTO>> importSelectorMap = selectorList.stream()
                 .collect(Collectors.groupingBy(SelectorDTO::getPluginId));
@@ -546,11 +696,7 @@ public class SelectorServiceImpl implements SelectorService {
             List<SelectorDTO> selectorDTOList = selectorEntry.getValue();
             if (CollectionUtils.isNotEmpty(selectorDTOList)) {
 
-                Map<String, String> existSelectorSet = Optional
-                        .ofNullable(pluginSelectorMap.get(pluginId))
-                        .orElseGet(Lists::newArrayList)
-                        .stream()
-                        .collect(Collectors.toMap(SelectorDO::getSelectorName, SelectorDO::getId));
+                Map<String, String> existSelectorSet = pluginSelectorMap.computeIfAbsent(pluginId, key -> new HashMap<>());
 
                 for (SelectorDTO selectorDTO : selectorDTOList) {
                     // filter by selectorName
@@ -564,7 +710,7 @@ public class SelectorServiceImpl implements SelectorService {
                     } else {
                         // gen new id
                         String selectorId = UUIDUtils.getInstance().generateShortUuid();
-                        selectorIdMapping.put(selectorDTO.getId(), selectorId);
+                        final String oldSelectorId = selectorDTO.getId();
                         selectorDTO.setId(selectorId);
                         selectorDTO.setNamespaceId(namespace);
                         selectorDTO.setPluginId(pluginId);
@@ -573,12 +719,16 @@ public class SelectorServiceImpl implements SelectorService {
                                             c.setSelectorId(selectorId);
                                             c.setId(null);
                                         });
-                        create(selectorDTO);
-                        successCount++;
+                        if (createForImport(selectorDTO, importedSelectors) > 0) {
+                            existSelectorSet.put(selectorName, selectorId);
+                            selectorIdMapping.put(oldSelectorId, selectorId);
+                            successCount++;
+                        }
                     }
                 }
             }
         }
+        publishImportEvent(importedSelectors);
         if (StringUtils.isNotEmpty(errorMsgBuilder)) {
             errorMsgBuilder.setLength(errorMsgBuilder.length() - 1);
             return ConfigImportResult
@@ -590,10 +740,17 @@ public class SelectorServiceImpl implements SelectorService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Boolean enabledByIdsAndNamespaceId(final List<String> ids, final Boolean enabled, final String namespaceId) {
+        pluginDataPermissionChecker.checkEnableSelectors(ids);
         ids.forEach(id -> {
             SelectorDO selectorDO = selectorMapper.selectById(id);
+            if (Objects.isNull(selectorDO) || !Objects.equals(selectorDO.getNamespaceId(), namespaceId)) {
+                // the selector does not belong to the request namespace; skip it
+                return;
+            }
+            registrationFencingGuard.assertSelectorWriteAllowed(selectorDO.getId());
             SelectorDO before = JsonUtils.jsonToObject(JsonUtils.toJson(selectorDO), SelectorDO.class);
             selectorDO.setEnabled(enabled);
+            aiPassthroughSelectorGuard.validate(SelectorDO.builder().id(id).enabled(enabled).build(), before, null);
             if (selectorMapper.updateEnable(id, enabled) > 0) {
                 List<SelectorConditionDO> conditionList = selectorConditionMapper.selectByQuery(new SelectorConditionQuery(selectorDO.getId()));
                 List<SelectorConditionDTO> selectorConditions = conditionList.stream().map(item -> {
@@ -624,7 +781,8 @@ public class SelectorServiceImpl implements SelectorService {
     }
 
     private void createCondition(final String selectorId, final List<SelectorConditionDTO> selectorConditions) {
-        for (SelectorConditionDTO condition : selectorConditions) {
+        // a full-flow selector carries no conditions when the request leaves the member out
+        for (SelectorConditionDTO condition : CollectionUtils.emptyIfNull(selectorConditions)) {
             condition.setSelectorId(selectorId);
             selectorConditionMapper.insertSelective(SelectorConditionDO.buildSelectorConditionDO(condition));
         }
@@ -632,6 +790,7 @@ public class SelectorServiceImpl implements SelectorService {
 
     private int deleteSelector(final List<SelectorDO> selectors, final List<PluginDO> plugins) {
         if (CollectionUtils.isNotEmpty(selectors)) {
+            selectors.forEach(selector -> registrationFencingGuard.assertSelectorWriteAllowed(selector.getId()));
             final List<String> selectorIds = ListUtil.map(selectors, BaseDO::getId);
             final int count = selectorMapper.deleteByIds(selectorIds);
             // delete all selector conditions
@@ -645,14 +804,41 @@ public class SelectorServiceImpl implements SelectorService {
     }
 
     private void publishEvent(final SelectorDO selectorDO, final List<SelectorConditionDTO> selectorConditions, final List<SelectorConditionDO> beforeSelectorCondition) {
+        SelectorData selectorData = buildSelectorData(selectorDO, selectorConditions, beforeSelectorCondition);
+        eventPublisher.publishEvent(new DataChangedEvent(ConfigGroupEnum.SELECTOR, DataEventTypeEnum.UPDATE,
+                Collections.singletonList(selectorData)));
+    }
+
+    private int createForImport(final SelectorDTO selectorDTO, final List<SelectorData> importedSelectors) {
+        SelectorDO selectorDO = SelectorDO.buildSelectorDO(selectorDTO);
+        aiPassthroughSelectorGuard.validate(selectorDO, selectorDO, selectorDTO.getSelectorConditions());
+        final int selectorCount = selectorMapper.insertSelective(selectorDO);
+        selectorDTO.setId(selectorDO.getId());
+        createCondition(selectorDO.getId(), selectorDTO.getSelectorConditions());
+        if (selectorCount > 0) {
+            importedSelectors.add(buildSelectorData(selectorDO, selectorDTO.getSelectorConditions(), Collections.emptyList()));
+            selectorEventPublisher.onCreated(selectorDO);
+        }
+        return selectorCount;
+    }
+
+    private void publishImportEvent(final List<SelectorData> importedSelectors) {
+        Map<String, List<SelectorData>> selectorsByNamespace = new LinkedHashMap<>();
+        for (SelectorData selector : importedSelectors) {
+            String namespaceId = StringUtils.defaultIfEmpty(selector.getNamespaceId(), SYS_DEFAULT_NAMESPACE_ID);
+            selector.setNamespaceId(namespaceId);
+            selectorsByNamespace.computeIfAbsent(namespaceId, key -> new ArrayList<>()).add(selector);
+        }
+        selectorsByNamespace.values().forEach(selectors ->
+                eventPublisher.publishEvent(new DataChangedEvent(ConfigGroupEnum.SELECTOR, DataEventTypeEnum.UPDATE, selectors)));
+    }
+
+    private SelectorData buildSelectorData(final SelectorDO selectorDO, final List<SelectorConditionDTO> selectorConditions,
+                                           final List<SelectorConditionDO> beforeSelectorCondition) {
         PluginDO pluginDO = pluginMapper.selectById(selectorDO.getPluginId());
         List<ConditionData> conditionDataList = ListUtil.map(selectorConditions, ConditionTransfer.INSTANCE::mapToSelectorDTO);
         List<ConditionData> beforeConditionDataList = ListUtil.map(beforeSelectorCondition, ConditionTransfer.INSTANCE::mapToSelectorDO);
-        // build selector data.
-        SelectorData selectorData = SelectorDO.transFrom(selectorDO, pluginDO.getName(), conditionDataList, beforeConditionDataList);
-        // publish change event.
-        eventPublisher.publishEvent(new DataChangedEvent(ConfigGroupEnum.SELECTOR, DataEventTypeEnum.UPDATE,
-                Collections.singletonList(selectorData)));
+        return SelectorDO.transFrom(selectorDO, pluginDO.getName(), conditionDataList, beforeConditionDataList);
     }
 
     private SelectorData buildSelectorData(final SelectorDO selectorDO) {
@@ -718,6 +904,9 @@ public class SelectorServiceImpl implements SelectorService {
                 })
                 .filter(Objects::nonNull)
                 .collect(Collectors.toList());
+    }
+
+    private record ResolvedDiscovery(SelectorDO selector, DiscoveryHandlerDO handler, DiscoveryDO discovery, String pluginName) {
     }
 
 }

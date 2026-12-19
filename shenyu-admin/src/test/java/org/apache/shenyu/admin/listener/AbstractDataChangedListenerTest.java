@@ -18,6 +18,7 @@
 package org.apache.shenyu.admin.listener;
 
 import com.google.common.collect.Lists;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.shenyu.admin.listener.http.HttpLongPollingDataChangedListener;
 import org.apache.shenyu.admin.model.vo.NamespaceVO;
 import org.apache.shenyu.admin.service.AppAuthService;
@@ -44,14 +45,28 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.shenyu.common.constant.Constants.SYS_DEFAULT_NAMESPACE_ID;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import org.apache.shenyu.admin.service.AiProxyApiKeyService;
 
@@ -123,19 +138,19 @@ public final class AbstractDataChangedListenerTest {
         aiProxyApiKeyServiceField.set(listener, aiProxyApiKeyService);
 
         List<AppAuthData> appAuthDatas = Lists.newArrayList(mock(AppAuthData.class));
-        when(appAuthService.listAll()).thenReturn(appAuthDatas);
+        when(appAuthService.listAllByNamespaceId(SYS_DEFAULT_NAMESPACE_ID)).thenReturn(appAuthDatas);
         List<PluginData> pluginDatas = Lists.newArrayList(mock(PluginData.class));
         when(namespacePluginService.listAll(SYS_DEFAULT_NAMESPACE_ID)).thenReturn(pluginDatas);
         List<RuleData> ruleDatas = Lists.newArrayList(mock(RuleData.class));
-        when(ruleService.listAll()).thenReturn(ruleDatas);
+        when(ruleService.listAllByNamespaceId(SYS_DEFAULT_NAMESPACE_ID)).thenReturn(ruleDatas);
         List<SelectorData> selectorDatas = Lists.newArrayList(mock(SelectorData.class));
-        when(selectorService.listAll()).thenReturn(selectorDatas);
+        when(selectorService.listAllByNamespaceId(SYS_DEFAULT_NAMESPACE_ID)).thenReturn(selectorDatas);
         List<MetaData> metaDatas = Lists.newArrayList(mock(MetaData.class));
-        when(metaDataService.listAll()).thenReturn(metaDatas);
+        when(metaDataService.listAllByNamespaceId(SYS_DEFAULT_NAMESPACE_ID)).thenReturn(metaDatas);
         List<ProxySelectorData> proxySelectorDatas = Lists.newArrayList(mock(ProxySelectorData.class));
-        when(proxySelectorService.listAll()).thenReturn(proxySelectorDatas);
+        when(proxySelectorService.listAllByNamespaceId(SYS_DEFAULT_NAMESPACE_ID)).thenReturn(proxySelectorDatas);
         List<DiscoverySyncData> discoverySyncDatas = Lists.newArrayList(mock(DiscoverySyncData.class));
-        when(discoveryUpstreamService.listAll()).thenReturn(discoverySyncDatas);
+        when(discoveryUpstreamService.listAllByNamespaceId(SYS_DEFAULT_NAMESPACE_ID)).thenReturn(discoverySyncDatas);
         List<NamespaceVO> list = new ArrayList<>();
         NamespaceVO namespaceVO = new NamespaceVO();
         namespaceVO.setNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
@@ -146,6 +161,157 @@ public final class AbstractDataChangedListenerTest {
         listener.getCache().clear();
     }
 
+    @Test
+    void refreshesOnlyTheRequestedNamespaceForEverySyncGroup() {
+        for (String namespace : new String[]{"namespace-a", "namespace-b"}) {
+            when(selectorService.listAllByNamespaceId(namespace)).thenReturn(java.util.Collections.singletonList(
+                    SelectorData.builder().id(namespace).namespaceId(namespace).build()));
+            listener.updateSelectorCache(namespace);
+            listener.updateRuleCache(namespace);
+            listener.updateAppAuthCache(namespace);
+            listener.updateMetaDataCache(namespace);
+            listener.updateProxySelectorDataCache(namespace);
+            listener.updateDiscoveryUpstreamDataCache(namespace);
+            listener.updateAiProxyApiKeyCache(namespace);
+            verify(selectorService).listAllByNamespaceId(namespace);
+            verify(ruleService).listAllByNamespaceId(namespace);
+            verify(appAuthService).listAllByNamespaceId(namespace);
+            verify(metaDataService).listAllByNamespaceId(namespace);
+            verify(proxySelectorService).listAllByNamespaceId(namespace);
+            verify(discoveryUpstreamService).listAllByNamespaceId(namespace);
+            verify(aiProxyApiKeyService).listAllByNamespaceId(namespace);
+            SelectorData cached = (SelectorData) listener.fetchConfig(ConfigGroupEnum.SELECTOR, namespace).getData().get(0);
+            assertEquals(namespace, cached.getNamespaceId());
+        }
+        verify(selectorService, never()).listAll();
+        verify(ruleService, never()).listAll();
+        verify(appAuthService, never()).listAll();
+        verify(metaDataService, never()).listAll();
+        verify(proxySelectorService, never()).listAll();
+        verify(discoveryUpstreamService, never()).listAll();
+        verify(aiProxyApiKeyService, never()).listAll();
+    }
+
+    @Test
+    void splitsMixedNamespaceChangesForEverySyncGroup() {
+        when(appAuthService.listAllByNamespaceId("namespace-a")).thenReturn(Collections.emptyList());
+        when(appAuthService.listAllByNamespaceId("namespace-b")).thenReturn(Collections.emptyList());
+        when(namespacePluginService.listAll("namespace-a")).thenReturn(Collections.emptyList());
+        when(namespacePluginService.listAll("namespace-b")).thenReturn(Collections.emptyList());
+        when(ruleService.listAllByNamespaceId("namespace-a")).thenReturn(Collections.emptyList());
+        when(ruleService.listAllByNamespaceId("namespace-b")).thenReturn(Collections.emptyList());
+        when(selectorService.listAllByNamespaceId("namespace-a")).thenReturn(Collections.emptyList());
+        when(selectorService.listAllByNamespaceId("namespace-b")).thenReturn(Collections.emptyList());
+        when(metaDataService.listAllByNamespaceId("namespace-a")).thenReturn(Collections.emptyList());
+        when(metaDataService.listAllByNamespaceId("namespace-b")).thenReturn(Collections.emptyList());
+        when(proxySelectorService.listAllByNamespaceId("namespace-a")).thenReturn(Collections.emptyList());
+        when(proxySelectorService.listAllByNamespaceId("namespace-b")).thenReturn(Collections.emptyList());
+        when(discoveryUpstreamService.listAllByNamespaceId("namespace-a")).thenReturn(Collections.emptyList());
+        when(discoveryUpstreamService.listAllByNamespaceId("namespace-b")).thenReturn(Collections.emptyList());
+
+        AppAuthData appAuthA = appAuthData("namespace-a");
+        AppAuthData appAuthB = appAuthData("namespace-b");
+        AppAuthData appAuthDefault = appAuthData(null);
+        MetaData metaDataA = metaData("namespace-a");
+        MetaData metaDataB = metaData("namespace-b");
+        MetaData metaDataDefault = metaData(null);
+        PluginData pluginA = pluginData("namespace-a");
+        PluginData pluginB = pluginData("namespace-b");
+        PluginData pluginDefault = pluginData(null);
+        RuleData ruleA = ruleData("namespace-a");
+        RuleData ruleB = ruleData("namespace-b");
+        RuleData ruleDefault = ruleData(null);
+        SelectorData selectorA = selectorData("namespace-a");
+        SelectorData selectorB = selectorData("namespace-b");
+        SelectorData selectorDefault = selectorData(null);
+        ProxySelectorData proxySelectorA = proxySelectorData("namespace-a");
+        ProxySelectorData proxySelectorB = proxySelectorData("namespace-b");
+        ProxySelectorData proxySelectorDefault = proxySelectorData(null);
+        DiscoverySyncData discoveryA = discoverySyncData("namespace-a");
+        DiscoverySyncData discoveryB = discoverySyncData("namespace-b");
+        DiscoverySyncData discoveryDefault = discoverySyncData(null);
+        DataEventTypeEnum eventType = DataEventTypeEnum.UPDATE;
+
+        listener.onAppAuthChanged(Lists.newArrayList(appAuthB, null, appAuthDefault, appAuthA), eventType);
+        listener.onMetaDataChanged(Lists.newArrayList(metaDataB, null, metaDataDefault, metaDataA), eventType);
+        listener.onPluginChanged(Lists.newArrayList(pluginB, null, pluginDefault, pluginA), eventType);
+        listener.onRuleChanged(Lists.newArrayList(ruleB, null, ruleDefault, ruleA), eventType);
+        listener.onSelectorChanged(Lists.newArrayList(selectorB, null, selectorDefault, selectorA), eventType);
+        listener.onProxySelectorChanged(Lists.newArrayList(proxySelectorB, null, proxySelectorDefault, proxySelectorA), eventType);
+        listener.onDiscoveryUpstreamChanged(Lists.newArrayList(discoveryB, null, discoveryDefault, discoveryA), eventType);
+
+        assertEquals(21, listener.callbackBatches.size());
+        assertCallbackBatch(ConfigGroupEnum.APP_AUTH, "namespace-a", appAuthA);
+        assertCallbackBatch(ConfigGroupEnum.APP_AUTH, "namespace-b", appAuthB);
+        assertCallbackBatch(ConfigGroupEnum.APP_AUTH, SYS_DEFAULT_NAMESPACE_ID, appAuthDefault);
+        assertCallbackBatch(ConfigGroupEnum.META_DATA, "namespace-a", metaDataA);
+        assertCallbackBatch(ConfigGroupEnum.META_DATA, "namespace-b", metaDataB);
+        assertCallbackBatch(ConfigGroupEnum.META_DATA, SYS_DEFAULT_NAMESPACE_ID, metaDataDefault);
+        assertCallbackBatch(ConfigGroupEnum.PLUGIN, "namespace-a", pluginA);
+        assertCallbackBatch(ConfigGroupEnum.PLUGIN, "namespace-b", pluginB);
+        assertCallbackBatch(ConfigGroupEnum.PLUGIN, SYS_DEFAULT_NAMESPACE_ID, pluginDefault);
+        assertCallbackBatch(ConfigGroupEnum.RULE, "namespace-a", ruleA);
+        assertCallbackBatch(ConfigGroupEnum.RULE, "namespace-b", ruleB);
+        assertCallbackBatch(ConfigGroupEnum.RULE, SYS_DEFAULT_NAMESPACE_ID, ruleDefault);
+        assertCallbackBatch(ConfigGroupEnum.SELECTOR, "namespace-a", selectorA);
+        assertCallbackBatch(ConfigGroupEnum.SELECTOR, "namespace-b", selectorB);
+        assertCallbackBatch(ConfigGroupEnum.SELECTOR, SYS_DEFAULT_NAMESPACE_ID, selectorDefault);
+        assertCallbackBatch(ConfigGroupEnum.PROXY_SELECTOR, "namespace-a", proxySelectorA);
+        assertCallbackBatch(ConfigGroupEnum.PROXY_SELECTOR, "namespace-b", proxySelectorB);
+        assertCallbackBatch(ConfigGroupEnum.PROXY_SELECTOR, SYS_DEFAULT_NAMESPACE_ID, proxySelectorDefault);
+        assertCallbackBatch(ConfigGroupEnum.DISCOVER_UPSTREAM, "namespace-a", discoveryA);
+        assertCallbackBatch(ConfigGroupEnum.DISCOVER_UPSTREAM, "namespace-b", discoveryB);
+        assertCallbackBatch(ConfigGroupEnum.DISCOVER_UPSTREAM, SYS_DEFAULT_NAMESPACE_ID, discoveryDefault);
+    }
+
+    private AppAuthData appAuthData(final String namespaceId) {
+        AppAuthData data = mock(AppAuthData.class);
+        when(data.getNamespaceId()).thenReturn(namespaceId);
+        return data;
+    }
+
+    private MetaData metaData(final String namespaceId) {
+        MetaData data = mock(MetaData.class);
+        when(data.getNamespaceId()).thenReturn(namespaceId);
+        return data;
+    }
+
+    private PluginData pluginData(final String namespaceId) {
+        PluginData data = mock(PluginData.class);
+        when(data.getNamespaceId()).thenReturn(namespaceId);
+        return data;
+    }
+
+    private RuleData ruleData(final String namespaceId) {
+        RuleData data = mock(RuleData.class);
+        when(data.getNamespaceId()).thenReturn(namespaceId);
+        return data;
+    }
+
+    private SelectorData selectorData(final String namespaceId) {
+        SelectorData data = mock(SelectorData.class);
+        when(data.getNamespaceId()).thenReturn(namespaceId);
+        return data;
+    }
+
+    private ProxySelectorData proxySelectorData(final String namespaceId) {
+        ProxySelectorData data = mock(ProxySelectorData.class);
+        when(data.getNamespaceId()).thenReturn(namespaceId);
+        return data;
+    }
+
+    private DiscoverySyncData discoverySyncData(final String namespaceId) {
+        DiscoverySyncData data = mock(DiscoverySyncData.class);
+        when(data.getNamespaceId()).thenReturn(namespaceId);
+        return data;
+    }
+
+    private void assertCallbackBatch(final ConfigGroupEnum group, final String namespaceId, final Object expectedData) {
+        List<?> changed = listener.callbackBatches.get(group.name() + "_" + namespaceId);
+        assertEquals(1, changed.size());
+        assertSame(expectedData, changed.get(0));
+    }
+
     @AfterEach
     public void cleanUp() {
         listener.getCache().clear();
@@ -154,29 +320,124 @@ public final class AbstractDataChangedListenerTest {
     @Test
     public void testFetchConfig() {
         List<AppAuthData> appAuthDatas = Lists.newArrayList(mock(AppAuthData.class));
-        listener.updateCache(ConfigGroupEnum.APP_AUTH, appAuthDatas, SYS_DEFAULT_NAMESPACE_ID);
+        listener.updateCache(ConfigGroupEnum.APP_AUTH, () -> appAuthDatas, SYS_DEFAULT_NAMESPACE_ID);
         ConfigData<?> result1 = listener.fetchConfig(ConfigGroupEnum.APP_AUTH, SYS_DEFAULT_NAMESPACE_ID);
         assertNotNull(result1);
 
         List<PluginData> pluginDatas = Lists.newArrayList(mock(PluginData.class));
-        listener.updateCache(ConfigGroupEnum.PLUGIN, pluginDatas, SYS_DEFAULT_NAMESPACE_ID);
+        listener.updateCache(ConfigGroupEnum.PLUGIN, () -> pluginDatas, SYS_DEFAULT_NAMESPACE_ID);
         ConfigData<?> result2 = listener.fetchConfig(ConfigGroupEnum.PLUGIN, SYS_DEFAULT_NAMESPACE_ID);
         assertNotNull(result2);
 
         List<RuleData> ruleDatas = Lists.newArrayList(mock(RuleData.class));
-        listener.updateCache(ConfigGroupEnum.RULE, ruleDatas, SYS_DEFAULT_NAMESPACE_ID);
+        listener.updateCache(ConfigGroupEnum.RULE, () -> ruleDatas, SYS_DEFAULT_NAMESPACE_ID);
         ConfigData<?> result3 = listener.fetchConfig(ConfigGroupEnum.RULE, SYS_DEFAULT_NAMESPACE_ID);
         assertNotNull(result3);
 
         List<SelectorData> selectorDatas = Lists.newArrayList(mock(SelectorData.class));
-        listener.updateCache(ConfigGroupEnum.SELECTOR, selectorDatas, SYS_DEFAULT_NAMESPACE_ID);
+        listener.updateCache(ConfigGroupEnum.SELECTOR, () -> selectorDatas, SYS_DEFAULT_NAMESPACE_ID);
         ConfigData<?> result4 = listener.fetchConfig(ConfigGroupEnum.SELECTOR, SYS_DEFAULT_NAMESPACE_ID);
         assertNotNull(result4);
 
         List<MetaData> metaDatas = Lists.newArrayList(mock(MetaData.class));
-        listener.updateCache(ConfigGroupEnum.META_DATA, metaDatas, SYS_DEFAULT_NAMESPACE_ID);
+        listener.updateCache(ConfigGroupEnum.META_DATA, () -> metaDatas, SYS_DEFAULT_NAMESPACE_ID);
         ConfigData<?> result5 = listener.fetchConfig(ConfigGroupEnum.META_DATA, SYS_DEFAULT_NAMESPACE_ID);
         assertNotNull(result5);
+    }
+
+    @Test
+    public void testFetchConfigLoadsMissingGroupsForNewlyCreatedNamespaceAndPropagatesLaterEdit() {
+        listener.afterPropertiesSet();
+
+        String newNamespace = "ns-created-after-startup";
+        SelectorData divideSelector = SelectorData.builder()
+                .id("divide-selector-1")
+                .namespaceId(newNamespace)
+                .build();
+        when(namespacePluginService.listAll(newNamespace)).thenReturn(Collections.emptyList());
+        when(appAuthService.listAllByNamespaceId(newNamespace)).thenReturn(Collections.emptyList());
+        when(ruleService.listAllByNamespaceId(newNamespace)).thenReturn(Collections.emptyList());
+        when(selectorService.listAllByNamespaceId(newNamespace)).thenReturn(Collections.singletonList(divideSelector));
+        when(metaDataService.listAllByNamespaceId(newNamespace)).thenReturn(Collections.emptyList());
+        when(proxySelectorService.listAllByNamespaceId(newNamespace)).thenReturn(Collections.emptyList());
+        when(discoveryUpstreamService.listAllByNamespaceId(newNamespace)).thenReturn(Collections.emptyList());
+        when(aiProxyApiKeyService.listAllByNamespaceId(newNamespace)).thenReturn(Collections.emptyList());
+
+        // Simulate a route created in the new namespace while APP_AUTH and other groups were never written.
+        listener.onSelectorChanged(Collections.singletonList(divideSelector), DataEventTypeEnum.CREATE);
+        assertFalse(listener.getCache().containsKey(
+                HttpLongPollingDataChangedListener.buildCacheKey(newNamespace, ConfigGroupEnum.APP_AUTH.name())));
+
+        String emptyJsonMd5 = DigestUtils.md5Hex("[]");
+        for (ConfigGroupEnum group : ConfigGroupEnum.values()) {
+            ConfigData<?> fetched = listener.fetchConfig(group, newNamespace);
+            assertNotNull(fetched);
+            assertNotNull(fetched.getMd5());
+            assertTrue(fetched.getLastModifyTime() > 0);
+            assertNotNull(fetched.getData());
+            if (group == ConfigGroupEnum.SELECTOR) {
+                assertEquals(1, fetched.getData().size());
+                assertEquals("divide-selector-1", ((SelectorData) fetched.getData().get(0)).getId());
+            } else {
+                assertTrue(fetched.getData().isEmpty());
+                assertEquals(emptyJsonMd5, fetched.getMd5());
+            }
+        }
+        verify(appAuthService, times(1)).listAllByNamespaceId(newNamespace);
+        verify(selectorService, times(1)).listAllByNamespaceId(newNamespace);
+
+        // Subsequent APP_AUTH edit in the new namespace must update the cached snapshot and propagate.
+        AppAuthData newAuth = AppAuthData.builder()
+                .appKey("app-key-1")
+                .namespaceId(newNamespace)
+                .build();
+        when(appAuthService.listAllByNamespaceId(newNamespace)).thenReturn(Collections.singletonList(newAuth));
+        listener.onAppAuthChanged(Collections.singletonList(newAuth), DataEventTypeEnum.CREATE);
+
+        ConfigData<?> updatedAuth = listener.fetchConfig(ConfigGroupEnum.APP_AUTH, newNamespace);
+        assertEquals(1, updatedAuth.getData().size());
+        assertEquals("app-key-1", ((AppAuthData) updatedAuth.getData().get(0)).getAppKey());
+        assertFalse(emptyJsonMd5.equals(updatedAuth.getMd5()));
+        assertCallbackBatch(ConfigGroupEnum.APP_AUTH, newNamespace, newAuth);
+    }
+
+    @Test
+    public void testColdFetchDoesNotOverwriteConcurrentSameGroupPublication() throws Exception {
+        String newNamespace = "ns-concurrent-same-group";
+        AppAuthData committedAuth = AppAuthData.builder()
+                .appKey("concurrent-key")
+                .namespaceId(newNamespace)
+                .build();
+        CountDownLatch coldReadEntered = new CountDownLatch(1);
+        CountDownLatch releaseColdRead = new CountDownLatch(1);
+        AtomicInteger callIndex = new AtomicInteger();
+        when(appAuthService.listAllByNamespaceId(newNamespace)).thenAnswer(invocation -> {
+            if (callIndex.getAndIncrement() == 0) {
+                coldReadEntered.countDown();
+                assertTrue(releaseColdRead.await(5, TimeUnit.SECONDS));
+                return Collections.emptyList();
+            }
+            return Collections.singletonList(committedAuth);
+        });
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            final Future<ConfigData<?>> coldFetch = pool.submit(() -> listener.fetchConfig(ConfigGroupEnum.APP_AUTH, newNamespace));
+            assertTrue(coldReadEntered.await(5, TimeUnit.SECONDS));
+
+            // Publish a newer committed APP_AUTH snapshot while the cold fetch still holds the stale empty read.
+            listener.onAppAuthChanged(Collections.singletonList(committedAuth), DataEventTypeEnum.CREATE);
+            releaseColdRead.countDown();
+
+            ConfigData<?> fetchedDuringRace = coldFetch.get(5, TimeUnit.SECONDS);
+            ConfigData<?> finalFetched = listener.fetchConfig(ConfigGroupEnum.APP_AUTH, newNamespace);
+            assertEquals(1, fetchedDuringRace.getData().size());
+            assertEquals("concurrent-key", ((AppAuthData) fetchedDuringRace.getData().get(0)).getAppKey());
+            assertEquals(1, finalFetched.getData().size());
+            assertEquals("concurrent-key", ((AppAuthData) finalFetched.getData().get(0)).getAppKey());
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test
@@ -250,11 +511,13 @@ public final class AbstractDataChangedListenerTest {
     @Test
     public void testUpdateCache() {
         List<AppAuthData> appAuthDatas = Lists.newArrayList(mock(AppAuthData.class));
-        listener.updateCache(ConfigGroupEnum.APP_AUTH, appAuthDatas, SYS_DEFAULT_NAMESPACE_ID);
+        listener.updateCache(ConfigGroupEnum.APP_AUTH, () -> appAuthDatas, SYS_DEFAULT_NAMESPACE_ID);
         assertTrue(listener.getCache().containsKey(HttpLongPollingDataChangedListener.buildCacheKey(SYS_DEFAULT_NAMESPACE_ID, ConfigGroupEnum.APP_AUTH.name())));
     }
 
     static class MockAbstractDataChangedListener extends AbstractDataChangedListener {
+
+        private final Map<String, List<?>> callbackBatches = new HashMap<>();
 
         @Override
         protected void afterInitialize() {
@@ -263,6 +526,47 @@ public final class AbstractDataChangedListenerTest {
 
         public ConcurrentMap<String, ConfigDataCache> getCache() {
             return CACHE;
+        }
+
+        @Override
+        protected void afterAppAuthChanged(final List<AppAuthData> changed, final DataEventTypeEnum eventType, final String namespaceId) {
+            recordCallback(ConfigGroupEnum.APP_AUTH, changed, namespaceId);
+        }
+
+        @Override
+        protected void afterMetaDataChanged(final List<MetaData> changed, final DataEventTypeEnum eventType, final String namespaceId) {
+            recordCallback(ConfigGroupEnum.META_DATA, changed, namespaceId);
+        }
+
+        @Override
+        protected void afterPluginChanged(final List<PluginData> changed, final DataEventTypeEnum eventType, final String namespaceId) {
+            // Preserve the AI proxy API key cache refresh performed by the base listener.
+            super.afterPluginChanged(changed, eventType, namespaceId);
+            recordCallback(ConfigGroupEnum.PLUGIN, changed, namespaceId);
+        }
+
+        @Override
+        protected void afterRuleChanged(final List<RuleData> changed, final DataEventTypeEnum eventType, final String namespaceId) {
+            recordCallback(ConfigGroupEnum.RULE, changed, namespaceId);
+        }
+
+        @Override
+        protected void afterSelectorChanged(final List<SelectorData> changed, final DataEventTypeEnum eventType, final String namespaceId) {
+            recordCallback(ConfigGroupEnum.SELECTOR, changed, namespaceId);
+        }
+
+        @Override
+        protected void afterProxySelectorChanged(final List<ProxySelectorData> changed, final DataEventTypeEnum eventType, final String namespaceId) {
+            recordCallback(ConfigGroupEnum.PROXY_SELECTOR, changed, namespaceId);
+        }
+
+        @Override
+        protected void afterDiscoveryUpstreamDataChanged(final List<DiscoverySyncData> changed, final DataEventTypeEnum eventType, final String namespaceId) {
+            recordCallback(ConfigGroupEnum.DISCOVER_UPSTREAM, changed, namespaceId);
+        }
+
+        private void recordCallback(final ConfigGroupEnum group, final List<?> changed, final String namespaceId) {
+            callbackBatches.put(group.name() + "_" + namespaceId, changed);
         }
     }
 }

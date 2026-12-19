@@ -25,18 +25,23 @@ import org.apache.shenyu.admin.model.query.ProxyApiKeyQuery;
 import org.apache.shenyu.admin.model.vo.ProxyApiKeyVO;
 import org.apache.shenyu.admin.model.page.PageParameter;
 import org.apache.shenyu.admin.model.page.CommonPager;
+import org.apache.shenyu.common.dto.ProxyApiKeyData;
 import org.apache.shenyu.common.enums.ConfigGroupEnum;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.springframework.context.ApplicationEventPublisher;
 
+import java.sql.Timestamp;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -77,21 +82,77 @@ class AiProxyApiKeyServiceImplTest {
         assertEquals(ConfigGroupEnum.AI_PROXY_API_KEY, captor.getValue().getGroupKey());
     }
 
-    @Test
-    void testUpdatePublishesEvent() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testUpdatePublishesPersistedMapping(final boolean enabled) {
         ProxyApiKeyDTO dto = new ProxyApiKeyDTO();
         dto.setId("id-1");
-        dto.setNamespaceId("default");
+        dto.setNamespaceId("namespace-1");
+        dto.setEnabled(enabled);
+        ProxyApiKeyDO persisted = new ProxyApiKeyDO("proxy-1", "description", enabled, "namespace-1");
+        persisted.setId("id-1");
+        persisted.setSelectorId("selector-1");
         when(mapper.updateSelective(any())).thenReturn(1);
-        service.update(dto);
+        when(mapper.selectById("id-1")).thenReturn(persisted);
+        when(realKeyResolver.resolveRealKey("selector-1")).thenReturn(Optional.of("real-1"));
+
+        assertEquals(1, service.update(dto));
+
         ArgumentCaptor<DataChangedEvent> captor = ArgumentCaptor.forClass(DataChangedEvent.class);
         verify(publisher).publishEvent(captor.capture());
         assertEquals(ConfigGroupEnum.AI_PROXY_API_KEY, captor.getValue().getGroupKey());
+        assertEquals(1, captor.getValue().getSource().size());
+        ProxyApiKeyData data = (ProxyApiKeyData) captor.getValue().getSource().get(0);
+        assertEquals("selector-1", data.getSelectorId());
+        assertEquals("proxy-1", data.getProxyApiKey());
+        assertEquals("namespace-1", data.getNamespaceId());
+        assertEquals("description", data.getDescription());
+        assertEquals(enabled, data.getEnabled());
+        assertEquals("real-1", data.getRealApiKey());
+    }
+
+    @Test
+    void testUpdateDescriptionPreservesEnabledStatus() {
+        ProxyApiKeyDTO dto = new ProxyApiKeyDTO();
+        dto.setId("id-1");
+        dto.setNamespaceId("namespace-1");
+        dto.setDescription("updated description");
+        ProxyApiKeyDO persisted = new ProxyApiKeyDO("proxy-1", "updated description", true, "namespace-1");
+        persisted.setId("id-1");
+        persisted.setSelectorId("selector-1");
+        when(mapper.updateSelective(any())).thenReturn(1);
+        when(mapper.selectById("id-1")).thenReturn(persisted);
+        when(realKeyResolver.resolveRealKey("selector-1")).thenReturn(Optional.of("real-1"));
+
+        assertEquals(1, service.update(dto));
+
+        ArgumentCaptor<DataChangedEvent> captor = ArgumentCaptor.forClass(DataChangedEvent.class);
+        verify(publisher).publishEvent(captor.capture());
+        ProxyApiKeyData data = (ProxyApiKeyData) captor.getValue().getSource().get(0);
+        assertEquals("selector-1", data.getSelectorId());
+        assertEquals("proxy-1", data.getProxyApiKey());
+        assertEquals("updated description", data.getDescription());
+        assertEquals(Boolean.TRUE, data.getEnabled());
+        assertEquals("real-1", data.getRealApiKey());
+    }
+
+    @Test
+    void testUpdateNoEventWhenNoRows() {
+        ProxyApiKeyDTO dto = new ProxyApiKeyDTO();
+        dto.setId("id-1");
+        dto.setNamespaceId("namespace-1");
+        dto.setEnabled(false);
+        when(mapper.updateSelective(any())).thenReturn(0);
+
+        assertEquals(0, service.update(dto));
+
+        verify(mapper, never()).selectById(any());
+        verify(publisher, never()).publishEvent(any());
     }
 
     @Test
     void testEnabledPublishesEvent() {
-        when(mapper.updateEnableBatch(any(), any())).thenReturn(1);
+        when(mapper.updateEnableBatch(any(), any(), any())).thenReturn(1);
         ProxyApiKeyDO e = new ProxyApiKeyDO();
         e.setId("1");
         e.setProxyApiKey("p");
@@ -102,6 +163,8 @@ class AiProxyApiKeyServiceImplTest {
         ArgumentCaptor<DataChangedEvent> captor = ArgumentCaptor.forClass(DataChangedEvent.class);
         verify(publisher).publishEvent(captor.capture());
         assertEquals(ConfigGroupEnum.AI_PROXY_API_KEY, captor.getValue().getGroupKey());
+        List<?> synchronizedKeys = (List<?>) captor.getValue().getSource();
+        assertEquals("1", ((org.apache.shenyu.common.dto.ProxyApiKeyData) synchronizedKeys.get(0)).getId());
     }
 
     @Test
@@ -178,4 +241,38 @@ class AiProxyApiKeyServiceImplTest {
         service.delete(Collections.singletonList("1"));
         verify(publisher, never()).publishEvent(any());
     }
-} 
+
+    @Test
+    void testCreateSetsTimestamps() {
+        ProxyApiKeyDTO dto = new ProxyApiKeyDTO();
+        dto.setNamespaceId("default");
+        when(mapper.insert(any())).thenReturn(1);
+        service.create(dto, "sel-1");
+        ArgumentCaptor<ProxyApiKeyDO> captor = ArgumentCaptor.forClass(ProxyApiKeyDO.class);
+        verify(mapper).insert(captor.capture());
+        assertNotNull(captor.getValue().getDateCreated());
+        assertNotNull(captor.getValue().getDateUpdated());
+    }
+
+    @Test
+    void testUpdateSetsUpdatedTimestamp() {
+        ProxyApiKeyDTO dto = new ProxyApiKeyDTO();
+        dto.setId("id-1");
+        dto.setNamespaceId("default");
+        when(mapper.updateSelective(any())).thenReturn(1);
+        service.update(dto);
+        ArgumentCaptor<ProxyApiKeyDO> captor = ArgumentCaptor.forClass(ProxyApiKeyDO.class);
+        verify(mapper).updateSelective(captor.capture());
+        assertNotNull(captor.getValue().getDateUpdated());
+    }
+
+    @Test
+    void testEnabledPassesUpdatedTimestamp() {
+        when(mapper.updateEnableBatch(any(), any(), any())).thenReturn(1);
+        when(mapper.selectByIds(any())).thenReturn(Collections.emptyList());
+        service.enabled(Collections.singletonList("1"), Boolean.TRUE);
+        ArgumentCaptor<Timestamp> captor = ArgumentCaptor.forClass(Timestamp.class);
+        verify(mapper).updateEnableBatch(any(), any(), captor.capture());
+        assertNotNull(captor.getValue());
+    }
+}

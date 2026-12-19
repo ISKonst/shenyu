@@ -28,6 +28,7 @@ import org.apache.shenyu.plugin.mcp.server.callback.ShenyuToolCallback;
 import org.apache.shenyu.plugin.mcp.server.definition.ShenyuToolDefinition;
 import org.apache.shenyu.plugin.mcp.server.transport.ShenyuSseServerTransportProvider;
 import org.apache.shenyu.plugin.mcp.server.transport.ShenyuStreamableHttpServerTransportProvider;
+import org.apache.shenyu.plugin.mcp.server.transport.McpSessionPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.mcp.McpToolUtils;
@@ -37,12 +38,13 @@ import org.springframework.util.AntPathMatcher;
 import org.springframework.web.reactive.function.server.HandlerFunction;
 
 import java.time.Duration;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.Set;
-import java.util.HashSet;
-import java.util.Collections;
+import java.net.URI;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Enhanced Manager for MCP servers supporting shared server instances across multiple transport protocols.
@@ -54,7 +56,7 @@ import java.util.Collections;
  * @since 2.7.0.2
  */
 @Component
-public class ShenyuMcpServerManager {
+public class ShenyuMcpServerManager implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(ShenyuMcpServerManager.class);
 
@@ -65,6 +67,8 @@ public class ShenyuMcpServerManager {
 
     private static final String STREAMABLE_HTTP_PROTOCOL = "Streamable HTTP";
 
+    private static final Duration TOOL_OPERATION_TIMEOUT = Duration.ofSeconds(10);
+
     /**
      * AntPathMatcher for pattern matching.
      */
@@ -74,6 +78,15 @@ public class ShenyuMcpServerManager {
      * Shared ObjectMapper instance for JSON processing.
      */
     private final ObjectMapper objectMapper = new ObjectMapper();
+
+    /**
+     * CORS allow headers configured by {@code shenyu.cross.allowedHeaders}.
+     */
+    private final String corsAllowedHeaders;
+
+    private final McpSessionPolicy sessionPolicy;
+
+    private boolean closed;
 
     /**
      * Map to store normalized path to shared McpAsyncServer mapping.
@@ -90,6 +103,33 @@ public class ShenyuMcpServerManager {
      * Map to store composite transport providers for shared servers.
      */
     private final Map<String, CompositeTransportProvider> compositeTransportMap = new ConcurrentHashMap<>();
+
+    /**
+     * Instantiates a new manager with default CORS allow headers handling.
+     */
+    public ShenyuMcpServerManager() {
+        this(null);
+    }
+
+    /**
+     * Instantiates a new manager.
+     *
+     * @param corsAllowedHeaders CORS allow headers configured by {@code shenyu.cross.allowedHeaders}
+     */
+    public ShenyuMcpServerManager(final String corsAllowedHeaders) {
+        this(corsAllowedHeaders, McpSessionPolicy.unlimited());
+    }
+
+    /**
+     * Create a manager with startup-owned session limits.
+     *
+     * @param corsAllowedHeaders configured CORS headers
+     * @param sessionPolicy per-transport capacity and idle policy
+     */
+    public ShenyuMcpServerManager(final String corsAllowedHeaders, final McpSessionPolicy sessionPolicy) {
+        this.corsAllowedHeaders = corsAllowedHeaders;
+        this.sessionPolicy = Objects.requireNonNull(sessionPolicy);
+    }
 
     /**
      * Get or create a shared MCP server for the given path, supporting multiple transport protocols.
@@ -126,8 +166,11 @@ public class ShenyuMcpServerManager {
      * @return the transport provider
      */
     @SuppressWarnings("unchecked")
-    private <T> T getOrCreateTransport(final String normalizedPath, final String protocol, 
+    private synchronized <T> T getOrCreateTransport(final String normalizedPath, final String protocol,
                                       final java.util.function.Supplier<T> transportFactory) {
+        if (closed) {
+            throw new IllegalStateException("MCP server manager is closed");
+        }
         CompositeTransportProvider compositeTransport = getOrCreateCompositeTransport(normalizedPath);
         
         T transport = switch (protocol) {
@@ -151,7 +194,7 @@ public class ShenyuMcpServerManager {
      * @return normalized path
      */
     private String processPath(final String uri) {
-        return normalizeServerPath(extractBasePath(uri));
+        return normalizeServerPath(uri);
     }
 
     /**
@@ -223,11 +266,12 @@ public class ShenyuMcpServerManager {
      * Creates SSE transport provider.
      */
     private ShenyuSseServerTransportProvider createSseTransport(final String normalizedPath, final String messageEndPoint) {
-        String messageEndpoint = normalizedPath + messageEndPoint;
+        String messageEndpoint = joinPath(normalizedPath, messageEndPoint);
         ShenyuSseServerTransportProvider transportProvider = ShenyuSseServerTransportProvider.builder()
                 .objectMapper(objectMapper)
                 .sseEndpoint(normalizedPath)
                 .messageEndpoint(messageEndpoint)
+                .sessionPolicy(sessionPolicy)
                 .build();
 
         // Register routes
@@ -244,6 +288,8 @@ public class ShenyuMcpServerManager {
         ShenyuStreamableHttpServerTransportProvider transportProvider = ShenyuStreamableHttpServerTransportProvider.builder()
                 .objectMapper(objectMapper)
                 .endpoint(originalUri)
+                .allowedHeaders(corsAllowedHeaders)
+                .sessionPolicy(sessionPolicy)
                 .build();
 
         // Register routes for original URI
@@ -263,37 +309,15 @@ public class ShenyuMcpServerManager {
      */
     private void registerRoutes(final String primaryPath, final String secondaryPath, 
                                final HandlerFunction<?> primaryHandler, final HandlerFunction<?> secondaryHandler) {
-        routeMap.put(primaryPath, primaryHandler);
-        routeMap.put(primaryPath + "/**", primaryHandler);
+        String normalizedPrimaryPath = normalizeRoutePath(primaryPath);
+        routeMap.put(normalizedPrimaryPath, primaryHandler);
+        routeMap.put(normalizedPrimaryPath + "/**", primaryHandler);
         
         if (Objects.nonNull(secondaryPath) && Objects.nonNull(secondaryHandler)) {
-            routeMap.put(secondaryPath, secondaryHandler);
-            routeMap.put(secondaryPath + "/**", secondaryHandler);
+            String normalizedSecondaryPath = normalizeRoutePath(secondaryPath);
+            routeMap.put(normalizedSecondaryPath, secondaryHandler);
+            routeMap.put(normalizedSecondaryPath + "/**", secondaryHandler);
         }
-    }
-
-    /**
-     * Extract the base path from a URI by removing the /message suffix and any sub-paths.
-     *
-     * @param uri The URI to extract base path from
-     * @return The base path
-     */
-    private String extractBasePath(final String uri) {
-        String basePath = uri;
-
-        // Remove /message suffix if present
-        if (basePath.endsWith("/message")) {
-            basePath = basePath.substring(0, basePath.length() - "/message".length());
-        }
-
-        // For sub-paths, extract the main MCP server path
-        String[] pathSegments = basePath.split("/");
-        if (pathSegments.length >= 2) {
-            // Keep only the first two segments (empty + server-name)
-            basePath = "/" + pathSegments[1];
-        }
-
-        return basePath;
     }
 
     /**
@@ -335,7 +359,7 @@ public class ShenyuMcpServerManager {
      *
      * @param uri The URI to remove the server for
      */
-    public void removeMcpServer(final String uri) {
+    public synchronized void removeMcpServer(final String uri) {
         String normalizedPath = processPath(uri);
         LOG.info("Removing MCP server for URI: {} (normalized: {})", uri, normalizedPath);
 
@@ -357,6 +381,23 @@ public class ShenyuMcpServerManager {
         LOG.info("Removed MCP server for path: {}", normalizedPath);
     }
 
+    /** Stop the manager and immediately close the transports it still owns. */
+    @Override
+    public synchronized void close() {
+        closed = true;
+        compositeTransportMap.values().forEach(composite -> {
+            if (Objects.nonNull(composite.getSseTransport())) {
+                composite.getSseTransport().close();
+            }
+            if (Objects.nonNull(composite.getStreamableHttpTransport())) {
+                composite.getStreamableHttpTransport().close();
+            }
+        });
+        compositeTransportMap.clear();
+        sharedServerMap.clear();
+        routeMap.clear();
+    }
+
     /**
      * Adds a tool to the shared server instance, automatically available across all protocols.
      *
@@ -368,14 +409,10 @@ public class ShenyuMcpServerManager {
      */
     public synchronized void addTool(final String serverPath, final String name, final String description,
                         final String requestTemplate, final String inputSchema) {
-        String normalizedPath = normalizeServerPath(extractBasePath(serverPath));
+        String normalizedPath = processPath(serverPath);
 
-        // Remove existing tool first
-        try {
-            removeTool(serverPath, name);
-        } catch (Exception ignored) {
-            // ignore
-        }
+        // Do not replace a tool whose removal failed.
+        removeTool(serverPath, name);
 
         ToolDefinition shenyuToolDefinition = ShenyuToolDefinition.builder()
                 .name(name)
@@ -393,9 +430,9 @@ public class ShenyuMcpServerManager {
         if (Objects.nonNull(sharedServer)) {
             try {
                 for (AsyncToolSpecification asyncToolSpecification : McpToolUtils.toAsyncToolSpecifications(shenyuToolCallback)) {
-                    // Use non-blocking approach with timeout to prevent hanging
+                    // Bound the wait for the shared MCP server.
                     sharedServer.addTool(asyncToolSpecification)
-                            .timeout(Duration.ofSeconds(10))
+                            .timeout(TOOL_OPERATION_TIMEOUT)
                             .doOnSuccess(v -> LOG.debug("Successfully added tool '{}' to server for path: {}", name, normalizedPath))
                             .doOnError(e -> LOG.error("Failed to add tool '{}' to server for path: {}: {}", name, normalizedPath, e.getMessage()))
                             .block();
@@ -415,28 +452,47 @@ public class ShenyuMcpServerManager {
 
     /**
      * Removes a tool from the shared server instance.
+     * A missing tool is already removed. Other failures propagate to the configuration callback.
      *
      * @param serverPath the server path
      * @param name       the tool name
      */
     public void removeTool(final String serverPath, final String name) {
-        String normalizedPath = normalizeServerPath(serverPath);
+        String normalizedPath = processPath(serverPath);
         LOG.debug("Removing tool from shared server - name: {}, path: {}", name, normalizedPath);
 
         McpAsyncServer sharedServer = sharedServerMap.get(normalizedPath);
         if (Objects.nonNull(sharedServer)) {
             try {
-                sharedServer.removeTool(name).block();
+                sharedServer.removeTool(name).timeout(TOOL_OPERATION_TIMEOUT).block();
 
                 Set<String> protocols = getSupportedProtocols(normalizedPath);
                 LOG.info("Removed tool '{}' from shared server for path: {} (removed from protocols: {})",
                         name, normalizedPath, protocols);
-            } catch (Exception e) {
+            } catch (RuntimeException e) {
+                if (isToolNotFoundError(e)) {
+                    LOG.debug("Tool '{}' not found on shared server for path: {} (skip removal)",
+                            name, normalizedPath);
+                    return;
+                }
                 LOG.error("Failed to remove tool '{}' from shared server for path: {}", name, normalizedPath, e);
+                throw e;
             }
         } else {
             LOG.warn("No shared server found for path: {}", normalizedPath);
         }
+    }
+
+    private boolean isToolNotFoundError(final Throwable error) {
+        Throwable current = error;
+        while (Objects.nonNull(current)) {
+            String message = current.getMessage();
+            if (Objects.nonNull(message) && message.contains("Tool with name") && message.contains("not found")) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     /**
@@ -446,7 +502,7 @@ public class ShenyuMcpServerManager {
      * @return Set of supported protocols
      */
     public Set<String> getSupportedProtocols(final String serverPath) {
-        String normalizedPath = normalizeServerPath(serverPath);
+        String normalizedPath = processPath(serverPath);
         CompositeTransportProvider compositeTransport = compositeTransportMap.get(normalizedPath);
         return Objects.nonNull(compositeTransport) ? compositeTransport.getSupportedProtocols() : new HashSet<>();
     }
@@ -462,15 +518,117 @@ public class ShenyuMcpServerManager {
             return null;
         }
 
-        String normalizedPath = path;
-
-        // Remove /streamablehttp suffix
-        if (normalizedPath.endsWith("/streamablehttp")) {
-            normalizedPath = normalizedPath.substring(0, normalizedPath.length() - "/streamablehttp".length());
-            LOG.debug("Normalized Streamable HTTP path from '{}' to '{}' for shared server", path, normalizedPath);
+        String normalizedPath = path.trim();
+        if (normalizedPath.isEmpty()) {
+            return "/";
         }
 
+        try {
+            URI uri = URI.create(normalizedPath);
+            if (Objects.nonNull(uri.getScheme())) {
+                normalizedPath = uri.getRawPath();
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Keep original input when it's not a full URI.
+        }
+
+        if (Objects.isNull(normalizedPath) || normalizedPath.isEmpty()) {
+            normalizedPath = "/";
+        }
+        if (!normalizedPath.startsWith("/")) {
+            normalizedPath = "/" + normalizedPath;
+        }
+        int queryStart = normalizedPath.indexOf('?');
+        if (queryStart >= 0) {
+            normalizedPath = normalizedPath.substring(0, queryStart);
+        }
+        int fragmentStart = normalizedPath.indexOf('#');
+        if (fragmentStart >= 0) {
+            normalizedPath = normalizedPath.substring(0, fragmentStart);
+        }
+
+        normalizedPath = normalizedPath.replaceAll("/{2,}", "/");
+        if (normalizedPath.endsWith("/**")) {
+            normalizedPath = normalizedPath.substring(0, normalizedPath.length() - "/**".length());
+        }
+        normalizedPath = removeSuffix(normalizedPath, "/message");
+        normalizedPath = removeSuffix(normalizedPath, "/sse");
+        normalizedPath = removeSuffix(normalizedPath, "/streamablehttp");
+
+        if (normalizedPath.length() > 1 && normalizedPath.endsWith("/")) {
+            normalizedPath = normalizedPath.substring(0, normalizedPath.length() - 1);
+        }
+        if (normalizedPath.isEmpty()) {
+            return "/";
+        }
         return normalizedPath;
+    }
+
+    private String normalizeRoutePath(final String path) {
+        String routePath = Objects.isNull(path) ? "/" : path;
+        routePath = routePath.trim();
+        if (routePath.isEmpty()) {
+            return "/";
+        }
+
+        try {
+            URI uri = URI.create(routePath);
+            if (Objects.nonNull(uri.getScheme())) {
+                routePath = uri.getRawPath();
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Keep original input when it's not a full URI.
+        }
+
+        if (Objects.isNull(routePath) || routePath.isEmpty()) {
+            routePath = "/";
+        }
+        if (!routePath.startsWith("/")) {
+            routePath = "/" + routePath;
+        }
+
+        int queryStart = routePath.indexOf('?');
+        if (queryStart >= 0) {
+            routePath = routePath.substring(0, queryStart);
+        }
+        int fragmentStart = routePath.indexOf('#');
+        if (fragmentStart >= 0) {
+            routePath = routePath.substring(0, fragmentStart);
+        }
+        routePath = routePath.replaceAll("/{2,}", "/");
+        if (routePath.length() > 1 && routePath.endsWith("/")) {
+            routePath = routePath.substring(0, routePath.length() - 1);
+        }
+        if (routePath.isEmpty()) {
+            return "/";
+        }
+        return routePath;
+    }
+
+    private String joinPath(final String basePath, final String subPath) {
+        String safeBase = normalizeRoutePath(basePath);
+        if (Objects.isNull(subPath) || subPath.trim().isEmpty()) {
+            return safeBase;
+        }
+        String safeSub = subPath.trim();
+        if (safeBase.endsWith("/") && safeSub.startsWith("/")) {
+            return safeBase + safeSub.substring(1);
+        }
+        if (!safeBase.endsWith("/") && !safeSub.startsWith("/")) {
+            return safeBase + "/" + safeSub;
+        }
+        return safeBase + safeSub;
+    }
+
+    private String removeSuffix(final String value, final String suffix) {
+        if (Objects.isNull(value) || Objects.isNull(suffix) || suffix.isEmpty()) {
+            return value;
+        }
+        if (value.endsWith(suffix)) {
+            String result = value.substring(0, value.length() - suffix.length());
+            return result.isEmpty() ? "/" : result;
+        }
+        return value;
     }
 
     /**

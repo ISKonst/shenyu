@@ -18,6 +18,7 @@
 package org.apache.shenyu.common.concurrent;
 
 import java.lang.instrument.Instrumentation;
+import java.util.Iterator;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
@@ -33,7 +34,7 @@ public class MemoryLimiter {
 
     private final Instrumentation inst;
 
-    private long memoryLimit;
+    private volatile long memoryLimit;
 
     private final LongAdder memory = new LongAdder();
 
@@ -66,7 +67,13 @@ public class MemoryLimiter {
         if (memoryLimit <= 0) {
             throw new IllegalArgumentException();
         }
-        this.memoryLimit = memoryLimit;
+        acquireLock.lock();
+        try {
+            this.memoryLimit = memoryLimit;
+            notLimited.signalAll();
+        } finally {
+            acquireLock.unlock();
+        }
     }
 
     /**
@@ -327,14 +334,32 @@ public class MemoryLimiter {
     }
 
     /**
+     * Release the entries removed together and wake producers with different size requirements.
+     *
+     * @param elements the removed entries
+     */
+    void releaseAll(final Iterator<?> elements) {
+        long released = 0;
+        while (elements.hasNext()) {
+            released += inst.getObjectSize(elements.next());
+        }
+        fullyLock();
+        try {
+            memory.add(-released);
+            notLimited.signalAll();
+        } finally {
+            fullyUnlock();
+        }
+    }
+
+    /**
      * reset this MemoryLimiter.
      */
     public void reset() {
         fullyLock();
         try {
-            if (memory.sumThenReset() < memoryLimit) {
-                notLimited.signal();
-            }
+            memory.reset();
+            notLimited.signalAll();
         } finally {
             fullyUnlock();
         }

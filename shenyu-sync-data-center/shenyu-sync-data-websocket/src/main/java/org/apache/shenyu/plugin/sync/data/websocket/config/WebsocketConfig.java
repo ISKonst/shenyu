@@ -17,6 +17,7 @@
 
 package org.apache.shenyu.plugin.sync.data.websocket.config;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
@@ -32,6 +33,70 @@ public class WebsocketConfig {
      * allowOrigin.
      */
     private String allowOrigin;
+
+    /**
+     * WebSocket sync token.
+     */
+    private String token;
+
+    private boolean initialSyncReadiness;
+
+    /**
+     * Accept the compact-v1 Discovery wire projection on this gateway connection.
+     */
+    private boolean compactDiscoveryPayload;
+
+    /**
+     * Master check interval in seconds.
+     */
+    private int masterCheckInterval = 60;
+
+    /**
+     * Additional advertised master origins trusted besides the configured seed origins.
+     * Entries are {@code host}, {@code host:port} or a {@code ws(s)://} URI; an entry
+     * without a port trusts that host on any port.
+     */
+    private List<String> trustedMasterHosts = new ArrayList<>();
+
+    /**
+     * Explicitly allow an advertised plaintext {@code ws} master after a secure {@code wss}
+     * connection. Off by default so a server advertisement cannot silently downgrade transport.
+     */
+    private boolean allowInsecureMasterRedirect;
+
+    /**
+     * Whether this gateway accepts compact Discovery payloads.
+     *
+     * @return whether compact payloads are accepted
+     */
+    public boolean isCompactDiscoveryPayload() {
+        return compactDiscoveryPayload;
+    }
+
+    /**
+     * Advertise support after auditing this gateway's Discovery subscribers.
+     *
+     * @param compactDiscoveryPayload whether compact payloads are accepted
+     */
+    public void setCompactDiscoveryPayload(final boolean compactDiscoveryPayload) {
+        this.compactDiscoveryPayload = compactDiscoveryPayload;
+    }
+
+    /**
+     * Whether the opt-in initial synchronization protocol is required.
+     * @return enabled
+     */
+    public boolean isInitialSyncReadiness() {
+        return initialSyncReadiness;
+    }
+
+    /**
+     * Enable initial synchronization readiness.
+     * @param initialSyncReadiness enabled
+     */
+    public void setInitialSyncReadiness(final boolean initialSyncReadiness) {
+        this.initialSyncReadiness = initialSyncReadiness;
+    }
 
     /**
      * get urls.
@@ -66,6 +131,76 @@ public class WebsocketConfig {
     public void setAllowOrigin(final String allowOrigin) {
         this.allowOrigin = allowOrigin;
     }
+
+    /**
+     * get token.
+     * @return token
+     */
+    public String getToken() {
+        return token;
+    }
+
+    /**
+     * set token.
+     * @param token token
+     */
+    public void setToken(final String token) {
+        this.token = token;
+    }
+
+    /**
+     * get additionally trusted advertised master origins.
+     *
+     * @return trusted master origin entries
+     */
+    public List<String> getTrustedMasterHosts() {
+        return trustedMasterHosts;
+    }
+
+    /**
+     * set additionally trusted advertised master origins.
+     *
+     * @param trustedMasterHosts trusted master origin entries
+     */
+    public void setTrustedMasterHosts(final List<String> trustedMasterHosts) {
+        this.trustedMasterHosts = trustedMasterHosts;
+    }
+
+    /**
+     * Whether a wss connection may follow a plaintext ws advertised master.
+     *
+     * @return whether insecure master redirect is explicitly allowed
+     */
+    public boolean isAllowInsecureMasterRedirect() {
+        return allowInsecureMasterRedirect;
+    }
+
+    /**
+     * set whether a wss connection may follow a plaintext ws advertised master.
+     *
+     * @param allowInsecureMasterRedirect whether insecure redirect is allowed
+     */
+    public void setAllowInsecureMasterRedirect(final boolean allowInsecureMasterRedirect) {
+        this.allowInsecureMasterRedirect = allowInsecureMasterRedirect;
+    }
+
+    /**
+     * get master check interval in seconds.
+     *
+     * @return master check interval
+     */
+    public int getMasterCheckInterval() {
+        return masterCheckInterval;
+    }
+
+    /**
+     * set master check interval in seconds.
+     *
+     * @param masterCheckInterval master check interval
+     */
+    public void setMasterCheckInterval(final int masterCheckInterval) {
+        this.masterCheckInterval = masterCheckInterval;
+    }
     
     @Override
     public boolean equals(final Object o) {
@@ -77,12 +212,19 @@ public class WebsocketConfig {
         }
         WebsocketConfig that = (WebsocketConfig) o;
         return Objects.equals(urls, that.urls)
-                && Objects.equals(allowOrigin, that.allowOrigin);
+                && Objects.equals(allowOrigin, that.allowOrigin)
+                && Objects.equals(token, that.token)
+                && initialSyncReadiness == that.initialSyncReadiness
+                && compactDiscoveryPayload == that.compactDiscoveryPayload
+                && masterCheckInterval == that.masterCheckInterval
+                && allowInsecureMasterRedirect == that.allowInsecureMasterRedirect
+                && Objects.equals(trustedMasterHosts, that.trustedMasterHosts);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(urls, allowOrigin);
+        return Objects.hash(urls, allowOrigin, token, initialSyncReadiness, compactDiscoveryPayload, masterCheckInterval,
+                trustedMasterHosts, allowInsecureMasterRedirect);
     }
 
     @Override
@@ -90,8 +232,17 @@ public class WebsocketConfig {
         return "WebsocketConfig{"
                 + "urls='"
                 + urls
+                + '\''
                 + ", allowOrigin='"
                 + allowOrigin
+                + '\''
+                + ", token='******'"
+                + ", masterCheckInterval="
+                + masterCheckInterval
+                + ", trustedMasterHosts="
+                + trustedMasterHosts
+                + ", allowInsecureMasterRedirect="
+                + allowInsecureMasterRedirect
                 + '}';
     }
 }

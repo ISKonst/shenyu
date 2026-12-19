@@ -49,11 +49,40 @@ public interface DiscoveryMapper extends ExistProvider {
     DiscoveryDO selectById(String id);
 
     /**
+     * Read the current discovery while registering a selector.
+     *
+     * @param id discovery id
+     * @return current discovery
+     */
+    DiscoveryDO selectByIdForUpdate(String id);
+
+    /**
+     * Read the current shared discovery after acquiring its plugin lock.
+     *
+     * @param pluginName plugin name
+     * @param level discovery level
+     * @param namespaceId namespace id
+     * @param discoveryType discovery type
+     * @return current discovery
+     */
+    DiscoveryDO selectByPluginNameAndLevelAndNamespaceIdAndTypeForUpdate(@Param("pluginName") String pluginName,
+            @Param("level") String level, @Param("namespaceId") String namespaceId, @Param("discoveryType") String discoveryType);
+
+
+    /**
      * selectAll.
      *
      * @return discoveryDOList
      */
     List<DiscoveryDO> selectAll();
+
+    /**
+     * Select related rows for one page in a single query.
+     *
+     * @param ids identifiers to match
+     * @return matching rows
+     */
+    List<DiscoveryDO> selectByIds(@Param("ids") List<String> ids);
 
     /**
      * selectAllByNamespaceId.
@@ -72,14 +101,18 @@ public interface DiscoveryMapper extends ExistProvider {
     List<DiscoveryDO> selectAllByNamespaceIds(List<String> namespaceIds);
 
     /**
-     * select discovery by plugin name and level.
+     * Select discovery definitions matching the lookup scope.
      *
      * @param pluginName    plugin name
      * @param level         level
      * @param namespaceId   namespaceId
-     * @return {@linkplain DiscoveryDO}
+     * @param selectorId optional regular selector ID
+     * @param discoveryType optional plugin discovery type
+     * @return at most two matching discoveries for ambiguity detection
      */
-    DiscoveryDO selectByPluginNameAndLevelAndNamespaceId(@Param("pluginName") String pluginName, @Param("level") String level, @Param("namespaceId") String namespaceId);
+    List<DiscoveryDO> selectByPluginNameAndLevelAndNamespaceId(@Param("pluginName") String pluginName, @Param("level") String level,
+                                                              @Param("namespaceId") String namespaceId, @Param("selectorId") String selectorId,
+                                                              @Param("discoveryType") String discoveryType);
 
     /**
      * select discovery by plugin name and level.
@@ -126,12 +159,13 @@ public interface DiscoveryMapper extends ExistProvider {
     int updateSelective(DiscoveryDO discoveryDO);
 
     /**
-     * delete discovery by id.
+     * delete discovery by id and namespace id.
      *
      * @param id primary key.
+     * @param namespaceId namespace id.
      * @return rows.
      */
-    int delete(String id);
+    int delete(@Param("id") String id, @Param("namespaceId") String namespaceId);
 
     /**
      * selectBySelectorNameAndPluginName.

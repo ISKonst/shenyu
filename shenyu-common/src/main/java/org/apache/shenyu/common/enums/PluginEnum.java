@@ -24,6 +24,9 @@ import java.util.stream.Collectors;
 
 /**
  * PluginEnum.
+ *
+ * <p>Logging plugin entries are kept as core compatibility API for AbstractLoggingPlugin,
+ * even when their concrete plugin modules are migrated out of the main tree.</p>
  */
 public enum PluginEnum {
 
@@ -35,17 +38,17 @@ public enum PluginEnum {
     /**
      * Tcp plugin enum.
      */
-    TCP(0, 0, "tcp"),
+    TCP(320, 0, "tcp"),
     
     /**
      * Mqtt plugin enum.
      */
-    MQTT(0, 0, "mqtt"),
+    MQTT(125, 0, "mqtt"),
 
     /**
      * the mock plugin enum.
      */
-    MOCK(8, 0, "mock"),
+    MOCK(1, 0, "mock"),
     
     /**
      * the cache plugin enum.
@@ -56,6 +59,11 @@ public enum PluginEnum {
      * Monitor plugin enum.
      */
     METRICS(15, 0, "metrics"),
+
+    /**
+     * Tracing plugin enum.
+     */
+    TRACING(0, 0, "tracing"),
     
     /**
      * Sign plugin enum.
@@ -111,6 +119,11 @@ public enum PluginEnum {
      * Rewrite plugin enum.
      */
     REWRITE(90, 0, "rewrite"),
+
+    /**
+     * Jwe payload plugin enum.
+     */
+    JWE_PAYLOAD(99, 0, "jwePayload"),
     
     /**
      * Cryptor request plugin enum.
@@ -145,7 +158,7 @@ public enum PluginEnum {
     /**
      * Resilience4J plugin enum.
      */
-    RESILIENCE4J(150, 0, "resilience4j"),
+    RESILIENCE4J(310, 0, "resilience4j"),
     
     /**
      * Logging console plugin enum.
@@ -166,19 +179,22 @@ public enum PluginEnum {
      * Logging Rabbitmq plugin enum.
      */
     LOGGING_RABBITMQ(171, 0, "loggingRabbitMQ"),
-    
+
     /**
-     * Logging AliYun sls enums.
+     * Logging Aliyun sls compatibility enum.
+     * The implementation moved to the plugin store, but the name and sort are stable API.
      */
     LOGGING_ALIYUN_SLS(175, 0, "loggingAliyunSls"),
 
     /**
-     * Logging Tencent cls enums.
+     * Logging Tencent cls compatibility enum.
+     * The implementation moved to the plugin store, but the name and sort are stable API.
      */
     LOGGING_TENCENT_CLS(176, 0, "loggingTencentCls"),
 
     /**
-     * Logging Huawei lts enums.
+     * Logging Huawei lts compatibility enum.
+     * The implementation moved to the plugin store, but the name and sort are stable API.
      */
     LOGGING_HUAWEI_LTS(177, 0, "loggingHuaweiLts"),
 
@@ -221,7 +237,12 @@ public enum PluginEnum {
      * Uri plugin enum.
      */
     URI(205, 0, "uri"),
-    
+
+    /**
+     * Shadow traffic plugin enum.
+     */
+    SHADOW(207, 0, "shadow"),
+
     /**
      * Web client plugin enum.
      */
@@ -263,11 +284,6 @@ public enum PluginEnum {
     GRPC(310, 0, "grpc"),
     
     /**
-     * Motan plugin enum.
-     */
-    MOTAN(310, 0, "motan"),
-
-    /**
      * Cryptor response plugin enum.
      */
     CRYPTOR_RESPONSE(410, 0, "cryptorResponse"),
@@ -280,7 +296,7 @@ public enum PluginEnum {
     /**
      * Key-auth plugin enum.
      */
-    KEY_AUTH(430, 0, "keyAuth"),
+    KEY_AUTH(150, 0, "keyAuth"),
 
     /**
      * Ai-proxy plugin enum.
@@ -288,9 +304,24 @@ public enum PluginEnum {
     AI_PROXY(199, 0, "aiProxy"),
 
     /**
+     * Agent gateway plugin enum.
+     */
+    AGENT_GATEWAY(169, 0, "agentGateway"),
+
+    /**
      * Ai-token-limiter plugin enum.
      */
     AI_TOKEN_LIMITER(171, 0, "aiTokenLimiter"),
+
+    /**
+     * Pii-detection plugin enum.
+     */
+    PII_DETECTION(196, 0, "piiDetection"),
+
+    /**
+     * Sensitive-word plugin enum.
+     */
+    SENSITIVE_WORD(197, 0, "sensitiveWord"),
 
     /**
      * Mcp-server plugin enum.
@@ -300,7 +331,7 @@ public enum PluginEnum {
     /**
      * Basic-auth plugin enum.
      */
-    BASIC_AUTH(35, 0, "basicAuth");
+    BASIC_AUTH(150, 0, "basicAuth");
     
     /**
      * When the application starts, the plugin is cached and we can obtained by name.

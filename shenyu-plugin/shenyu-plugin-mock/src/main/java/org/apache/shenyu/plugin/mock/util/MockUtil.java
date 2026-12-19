@@ -17,6 +17,8 @@
 
 package org.apache.shenyu.plugin.mock.util;
 
+import com.fasterxml.jackson.annotation.JsonValue;
+import com.fasterxml.jackson.databind.util.RawValue;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,7 +29,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.Objects;
-import java.util.Random;
+import java.util.regex.Pattern;
 
 import static org.apache.shenyu.plugin.mock.util.RandomUtil.randomLowerLetterString;
 
@@ -35,7 +37,7 @@ public final class MockUtil {
     
     private static final Logger LOG = LoggerFactory.getLogger(MockUtil.class);
     
-    private static final String DEFAULT_FORMAT = "YYYY-MM-dd HH:mm:ss";
+    private static final String DEFAULT_FORMAT = "yyyy-MM-dd HH:mm:ss";
     
     private static final String[] DOMAIN_SUFFIX = {"com", "org", "cn", "com.cn", "top", "edu", "io"};
     
@@ -114,8 +116,7 @@ public final class MockUtil {
      * @return chinese string
      */
     public static String zh(final int min, final int max) {
-        Random random = new Random();
-        int len = random.nextInt(max - min - 1) + min;
+        int len = RandomUtil.randomInt(min, max);
         return RandomStringUtils.random(len, 0x4e00, 0x9fa5, false, false);
     }
     
@@ -154,7 +155,7 @@ public final class MockUtil {
         LocalDateTime now = LocalDateTime.now();
         try {
             return DateTimeFormatter.ofPattern(format).format(now);
-        } catch (DateTimeException e) {
+        } catch (DateTimeException | IllegalArgumentException e) {
             LOG.warn("format fail,use default format :{}", DEFAULT_FORMAT);
             return DateTimeFormatter.ofPattern(DEFAULT_FORMAT).format(now);
         }
@@ -193,10 +194,11 @@ public final class MockUtil {
     }
     
     /**
-     * how to json this Object?
-     * com.fasterxml.jackson.databind.ser.std.NumberSerializer#serialize
+     * A numeric expression value with an optional display format.
      */
     public static class FormatDouble extends Number {
+
+        private static final Pattern JSON_NUMBER = Pattern.compile("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?");
         
         private final Double val;
         
@@ -218,6 +220,20 @@ public final class MockUtil {
                 return val.toString();
             }
             return String.format(format, val);
+        }
+
+        /**
+         * Keep the formatting of valid JSON numbers and quote other display values.
+         *
+         * @return the JSON representation
+         */
+        @JsonValue
+        public Object jsonValue() {
+            if (Objects.isNull(format)) {
+                return val;
+            }
+            String formatted = toString();
+            return JSON_NUMBER.matcher(formatted).matches() ? new RawValue(formatted) : formatted;
         }
         
         @Override

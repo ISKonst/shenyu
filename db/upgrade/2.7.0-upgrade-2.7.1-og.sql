@@ -347,3 +347,42 @@ ALTER TABLE "public"."discovery_upstream" RENAME COLUMN "url" TO "upstream_url";
 ALTER TABLE "public"."discovery_upstream" RENAME COLUMN "status" TO "upstream_status";
 
 ALTER TABLE "public"."discovery" RENAME COLUMN "level" TO "discovery_level";
+
+/* remove motan plugin */
+DELETE FROM "public"."api_rule_relation" WHERE "rule_id" IN (
+    SELECT "id" FROM (
+        SELECT "r"."id"
+        FROM "public"."rule" "r"
+        INNER JOIN "public"."selector" "s" ON "r"."selector_id" = "s"."id"
+        WHERE "s"."plugin_id" = '17'
+    ) AS "motan_rule_ids"
+);
+DELETE FROM "public"."rule_condition" WHERE "rule_id" IN (
+    SELECT "id" FROM (
+        SELECT "r"."id"
+        FROM "public"."rule" "r"
+        INNER JOIN "public"."selector" "s" ON "r"."selector_id" = "s"."id"
+        WHERE "s"."plugin_id" = '17'
+    ) AS "motan_rule_ids"
+);
+DELETE FROM "public"."rule" WHERE "selector_id" IN (
+    SELECT "id" FROM (SELECT "id" FROM "public"."selector" WHERE "plugin_id" = '17') AS "motan_selector_ids"
+);
+DELETE FROM "public"."selector_condition" WHERE "selector_id" IN (
+    SELECT "id" FROM (SELECT "id" FROM "public"."selector" WHERE "plugin_id" = '17') AS "motan_selector_ids"
+);
+DELETE FROM "public"."selector" WHERE "plugin_id" = '17';
+DELETE FROM "public"."meta_data" WHERE "rpc_type" = 'motan';
+DELETE FROM "public"."api" WHERE "rpc_type" = 'motan';
+DELETE FROM "public"."permission" WHERE "resource_id" IN ('1529403932781187079', '1529403932877656136', '1529403932877656137', '1529403932877656138', '1529403932877656139', '1529403932877656140', '1529403932877656141', '1529403932877656142', '1529403932877656143', '1529403932877656144');
+DELETE FROM "public"."resource" WHERE "id" IN ('1529403932781187079', '1529403932877656136', '1529403932877656137', '1529403932877656138', '1529403932877656139', '1529403932877656140', '1529403932877656141', '1529403932877656142', '1529403932877656143', '1529403932877656144');
+DELETE FROM "public"."namespace_plugin_rel" WHERE "plugin_id" = '17';
+DELETE FROM "public"."plugin_handle" WHERE "plugin_id" = '17';
+DELETE FROM "public"."plugin" WHERE "id" = '17';
+COMMENT ON COLUMN "public"."api"."rpc_type" IS 'http,dubbo,sofa,tars,websocket,springCloud,grpc';
+
+INSERT INTO "public"."plugin_handle" VALUES ('1529402613199979560', '5', 'retryBackOffSpec', 'retryBackOffSpec', 3, 2, 1, '{"required":"0","defaultValue":"default","placeholder":"retryBackOffSpec","rule":""}', '2026-07-31 18:02:53', '2026-07-31 18:02:53');
+
+INSERT INTO "public"."shenyu_dict" VALUES ('1529402613195784250', 'retryBackOffSpec', 'RETRY_BACKOFF_SPEC', 'default', 'default', 'default', 0, 1, '2026-07-31 18:02:53', '2026-07-31 18:02:53');
+INSERT INTO "public"."shenyu_dict" VALUES ('1529402613195784251', 'retryBackOffSpec', 'RETRY_BACKOFF_SPEC', 'fixed', 'fixed', 'fixed', 1, 1, '2026-07-31 18:02:53', '2026-07-31 18:02:53');
+INSERT INTO "public"."shenyu_dict" VALUES ('1529402613195784252', 'retryBackOffSpec', 'RETRY_BACKOFF_SPEC', 'exponential', 'exponential', 'exponential', 2, 1, '2026-07-31 18:02:53', '2026-07-31 18:02:53');

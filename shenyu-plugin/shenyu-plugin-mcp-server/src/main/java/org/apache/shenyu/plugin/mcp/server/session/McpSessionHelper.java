@@ -20,6 +20,8 @@ package org.apache.shenyu.plugin.mcp.server.session;
 import io.modelcontextprotocol.server.McpAsyncServerExchange;
 import io.modelcontextprotocol.server.McpSyncServerExchange;
 import io.modelcontextprotocol.spec.McpServerSession;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.model.ToolContext;
 
 import java.lang.reflect.Field;
@@ -28,9 +30,89 @@ import java.util.Objects;
 
 /**
  * Helper class for handling McpSession related operations.
+ *
+ * <p>Session IDs use the public SDK exchange API. Only callers requesting
+ * the concrete legacy session need access to SDK internals.
+ *
+ * @since 2.7.0.2
  */
 public class McpSessionHelper {
-    
+
+    /** Reactor transport-context key carrying the request-local ShenYu exchange. */
+    public static final String SHENYU_EXCHANGE_CONTEXT_KEY = "shenyu.serverWebExchange";
+
+    private static final Logger LOG = LoggerFactory.getLogger(McpSessionHelper.class);
+
+    /**
+     * SDK version for compatibility checking.
+     * This should be updated when testing with new SDK versions.
+     */
+    private static final String SUPPORTED_SDK_VERSION = "0.18.3";
+
+    /**
+     * Cached field reference for McpSyncServerExchange.exchange field.
+     * Null if not yet resolved or resolution failed.
+     */
+    private static volatile Field asyncExchangeFieldCache;
+
+    /**
+     * Cached field reference for McpAsyncServerExchange.session field.
+     * Null if not yet resolved or resolution failed.
+     */
+    private static volatile Field sessionFieldCache;
+
+    /**
+     * Flag indicating whether reflection fields have been resolved.
+     */
+    private static volatile boolean fieldsResolved;
+
+    /**
+     * Lock for resolving reflection fields.
+     */
+    private static final Object FIELD_RESOLVE_LOCK = new Object();
+
+    /**
+     * Resolves reflection fields for accessing internal SDK state.
+     * Resolve lazily for explicit legacy session access or a compatibility probe.
+     */
+    private static void resolveReflectionFields() {
+        try {
+            // Resolve asyncExchange field from McpSyncServerExchange
+            asyncExchangeFieldCache = McpSyncServerExchange.class.getDeclaredField("exchange");
+            asyncExchangeFieldCache.setAccessible(true);
+            LOG.info("Successfully resolved McpSyncServerExchange.exchange field for SDK compatibility");
+
+            // Resolve session field from McpAsyncServerExchange
+            sessionFieldCache = McpAsyncServerExchange.class.getDeclaredField("session");
+            sessionFieldCache.setAccessible(true);
+            LOG.info("Successfully resolved McpAsyncServerExchange.session field for SDK compatibility");
+
+            fieldsResolved = true;
+            LOG.info("MCP SDK reflection fields resolved successfully. Tested with SDK version: {}", SUPPORTED_SDK_VERSION);
+        } catch (NoSuchFieldException e) {
+            clearReflectionFieldCache();
+            LOG.error("SDK COMPATIBILITY ERROR: Failed to resolve reflection fields. "
+                    + "This indicates the MCP SDK API has changed. "
+                    + "Tested version: {}, Current SDK may be incompatible. "
+                    + "Missing field: {}", SUPPORTED_SDK_VERSION, e.getMessage());
+        } catch (SecurityException e) {
+            clearReflectionFieldCache();
+            LOG.error("SDK COMPATIBILITY ERROR: Security manager blocked reflection access. "
+                    + "Field resolution failed: {}", e.getMessage());
+        } catch (RuntimeException e) {
+            clearReflectionFieldCache();
+            LOG.error("SDK COMPATIBILITY ERROR: Unexpected runtime exception during reflection field resolution. "
+                    + "This may indicate module access restrictions or an incompatible SDK version "
+                    + "(tested: {}). Error: {}", SUPPORTED_SDK_VERSION, e.getMessage(), e);
+        }
+    }
+
+    private static void clearReflectionFieldCache() {
+        asyncExchangeFieldCache = null;
+        sessionFieldCache = null;
+        fieldsResolved = false;
+    }
+
     /**
      * Get McpSyncServerExchange from ToolContext.
      *
@@ -51,54 +133,94 @@ public class McpSessionHelper {
         }
         return mcpSyncServerExchange;
     }
-    
+
     /**
-     * Get sessionId from McpSyncServerExchange.
+     * Read the public SDK session ID without requiring a concrete session type.
      *
      * @param mcpSyncServerExchange the McpSyncServerExchange instance
      * @return the session id string
-     * @throws NoSuchFieldException if field not found
-     * @throws IllegalAccessException if field not accessible
+     * @throws IllegalArgumentException if the exchange is missing
      */
-    public static String getSessionId(final McpSyncServerExchange mcpSyncServerExchange)
-            throws NoSuchFieldException, IllegalAccessException {
-        Field asyncExchangeField = mcpSyncServerExchange.getClass().getDeclaredField("exchange");
-        asyncExchangeField.setAccessible(true);
-        Object session = getSession(mcpSyncServerExchange, asyncExchangeField);
-        if (Objects.isNull(session)) {
-            throw new IllegalArgumentException("Session is required in McpAsyncServerExchange");
+    public static String getSessionId(final McpSyncServerExchange mcpSyncServerExchange) {
+        if (Objects.isNull(mcpSyncServerExchange)) {
+            throw new IllegalArgumentException("McpSyncServerExchange is required");
         }
-        McpServerSession mcpServerSession = (McpServerSession) session;
-        return mcpServerSession.getId();
+        return mcpSyncServerExchange.sessionId();
     }
-    
+
     /**
-     * Get sessionId from McpSyncServerExchange.
+     * Get McpServerSession from McpSyncServerExchange.
+     *
+     * <p>Uses reflection to access internal SDK fields. If reflection fails,
+     * an IllegalStateException is thrown with SDK compatibility information.
      *
      * @param mcpSyncServerExchange the McpSyncServerExchange instance
-     * @return the session id string
-     * @throws NoSuchFieldException if field not found
-     * @throws IllegalAccessException if field not accessible
+     * @return the McpServerSession instance
+     * @throws IllegalArgumentException if the exchange does not hold a legacy server session
+     * @throws IllegalStateException if SDK reflection fails (API incompatibility)
      */
-    public static McpServerSession getSession(final McpSyncServerExchange mcpSyncServerExchange)
-            throws NoSuchFieldException, IllegalAccessException {
-        Field asyncExchangeField = mcpSyncServerExchange.getClass().getDeclaredField("exchange");
-        asyncExchangeField.setAccessible(true);
-        Object session = getSession(mcpSyncServerExchange, asyncExchangeField);
-        if (Objects.isNull(session)) {
-            throw new IllegalArgumentException("Session is required in McpAsyncServerExchange");
+    public static McpServerSession getSession(final McpSyncServerExchange mcpSyncServerExchange) {
+        checkReflectionAvailability();
+
+        try {
+            Object asyncExchange = asyncExchangeFieldCache.get(mcpSyncServerExchange);
+            if (Objects.isNull(asyncExchange)) {
+                throw new IllegalArgumentException("McpAsyncServerExchange is required in McpSyncServerExchange");
+            }
+            McpAsyncServerExchange mcpAsyncServerExchange = (McpAsyncServerExchange) asyncExchange;
+            Object session = sessionFieldCache.get(mcpAsyncServerExchange);
+            if (Objects.isNull(session)) {
+                throw new IllegalArgumentException("Session is required in McpAsyncServerExchange");
+            }
+            if (session instanceof McpServerSession serverSession) {
+                return serverSession;
+            }
+            throw new IllegalArgumentException("McpServerSession is required for legacy session access");
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException(
+                    "SDK COMPATIBILITY ERROR: Failed to access SDK internal fields via reflection. "
+                    + "This indicates the MCP SDK API has changed. "
+                    + "Tested SDK version: " + SUPPORTED_SDK_VERSION + ". "
+                    + "Error: " + e.getMessage(), e);
         }
-        return (McpServerSession) session;
     }
-    
-    private static Object getSession(final McpSyncServerExchange mcpSyncServerExchange, final Field asyncExchangeField) throws IllegalAccessException, NoSuchFieldException {
-        Object asyncExchange = asyncExchangeField.get(mcpSyncServerExchange);
-        if (Objects.isNull(asyncExchange)) {
-            throw new IllegalArgumentException("McpAsyncServerExchange is required in McpSyncServerExchange");
+
+    /**
+     * Checks if reflection fields are available and throws an informative exception if not.
+     *
+     * @throws IllegalStateException if reflection fields are not available
+     */
+    private static void checkReflectionAvailability() {
+        if (!isReflectionAvailable()) {
+            throw new IllegalStateException(
+                    "SDK COMPATIBILITY ERROR: MCP SDK reflection fields are not available. "
+                    + "Tested SDK version: " + SUPPORTED_SDK_VERSION + ". "
+                    + "Please verify SDK version compatibility or check logs for field resolution errors.");
         }
-        McpAsyncServerExchange mcpAsyncServerExchange = (McpAsyncServerExchange) asyncExchange;
-        Field sessionField = mcpAsyncServerExchange.getClass().getDeclaredField("session");
-        sessionField.setAccessible(true);
-        return sessionField.get(mcpAsyncServerExchange);
+    }
+
+    /**
+     * Check whether concrete legacy sessions can be accessed.
+     *
+     * @return true if the SDK fields can be resolved
+     */
+    public static boolean isReflectionAvailable() {
+        if (!fieldsResolved) {
+            synchronized (FIELD_RESOLVE_LOCK) {
+                if (!fieldsResolved) {
+                    resolveReflectionFields();
+                }
+            }
+        }
+        return fieldsResolved;
+    }
+
+    /**
+     * Returns the SDK version that this implementation has been tested with.
+     *
+     * @return the supported SDK version string
+     */
+    public static String getSupportedSdkVersion() {
+        return SUPPORTED_SDK_VERSION;
     }
 }

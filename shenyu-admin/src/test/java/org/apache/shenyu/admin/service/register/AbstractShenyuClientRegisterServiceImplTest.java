@@ -20,16 +20,21 @@ package org.apache.shenyu.admin.service.register;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.admin.mapper.NamespacePluginRelMapper;
 import org.apache.shenyu.admin.mapper.PluginMapper;
+import org.apache.shenyu.admin.mapper.SelectorMapper;
+import org.apache.shenyu.admin.listener.DataChangedEvent;
 import org.apache.shenyu.admin.model.dto.RuleDTO;
 import org.apache.shenyu.admin.model.entity.PluginDO;
 import org.apache.shenyu.admin.model.entity.SelectorDO;
 import org.apache.shenyu.admin.model.vo.NamespacePluginVO;
 import org.apache.shenyu.admin.model.vo.TagVO;
 import org.apache.shenyu.admin.service.SelectorService;
+import org.apache.shenyu.admin.service.DiscoveryService;
 import org.apache.shenyu.admin.service.RuleService;
 import org.apache.shenyu.admin.service.ApiService;
+import org.apache.shenyu.admin.service.DiscoveryUpstreamService;
 import org.apache.shenyu.admin.service.TagService;
 import org.apache.shenyu.admin.service.MetaDataService;
+import org.apache.shenyu.admin.service.fencing.RegistrationFencingGuard;
 import org.apache.shenyu.admin.service.impl.UpstreamCheckService;
 import org.apache.shenyu.admin.service.manager.RegisterApiDocService;
 import org.apache.shenyu.admin.utils.ShenyuResultMessage;
@@ -44,6 +49,9 @@ import org.apache.shenyu.register.common.dto.MetaDataRegisterDTO;
 import org.apache.shenyu.register.common.dto.URIRegisterDTO;
 import org.apache.shenyu.register.common.enums.EventType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
@@ -51,6 +59,13 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -63,6 +78,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.doAnswer;
 
 /**
  * Test cases for AbstractShenyuClientRegisterServiceImpl.
@@ -103,6 +122,26 @@ public final class AbstractShenyuClientRegisterServiceImplTest {
 
     @Mock
     private PluginMapper pluginMapper;
+
+    @Mock
+    private SelectorMapper selectorMapper;
+
+    @Mock
+    private DiscoveryService discoveryService;
+
+    @Mock
+    private RegistrationFencingGuard registrationFencingGuard;
+
+    @Mock
+    private DiscoveryUpstreamService discoveryUpstreamService;
+
+    @BeforeEach
+    void setUpTransaction() {
+        PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
+        when(transactionManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        ReflectionTestUtils.setField(abstractShenyuClientRegisterService, "transactionManager", transactionManager);
+        when(discoveryService.registerDefaultDiscovery(any(), any(), any())).thenReturn("handler");
+    }
 
     @Test
     public void testRegister() {
@@ -177,7 +216,7 @@ public final class AbstractShenyuClientRegisterServiceImplTest {
         assertThrows(ShenyuException.class, () -> abstractShenyuClientRegisterService.doRegisterURI("Selector_Name", Collections.singletonList(uriRegisterDTO), SYS_DEFAULT_NAMESPACE_ID));
 
         SelectorDO selectorDO = mock(SelectorDO.class);
-        when(selectorService.findByNameAndPluginNameAndNamespaceId(any(), any(), any())).thenReturn(selectorDO);
+        when(selectorMapper.findByNameAndPluginNameAndNamespaceIdForUpdate(any(), any(), any())).thenReturn(selectorDO);
         SelectorData selectorData = new SelectorData();
         when(selectorService.buildByNameAndPluginNameAndNamespaceId(any(), any(), any())).thenReturn(selectorData);
         PluginDO plugin = new PluginDO();
@@ -189,6 +228,98 @@ public final class AbstractShenyuClientRegisterServiceImplTest {
         namespacePlugin.setNamespaceId(Constants.SYS_DEFAULT_NAMESPACE_ID);
         when(namespacePluginRelMapper.selectByPluginIdAndNamespaceId(pluginDO.getId(), Constants.SYS_DEFAULT_NAMESPACE_ID)).thenReturn(namespacePlugin);
         assertEquals(ShenyuResultMessage.SUCCESS, abstractShenyuClientRegisterService.doRegisterURI("Selector_Name", Collections.singletonList(uriRegisterDTO), SYS_DEFAULT_NAMESPACE_ID));
+    }
+
+    @Test
+    public void registrationHandleAndDiscoveryWritesStayInsideOneTransaction() {
+        List<String> steps = new ArrayList<>();
+        PlatformTransactionManager transactionManager = new PlatformTransactionManager() {
+            @Override
+            public TransactionStatus getTransaction(final TransactionDefinition definition) {
+                steps.add("begin");
+                TransactionSynchronizationManager.setActualTransactionActive(true);
+                return new SimpleTransactionStatus();
+            }
+
+            @Override
+            public void commit(final TransactionStatus status) {
+                steps.add("commit");
+                TransactionSynchronizationManager.setActualTransactionActive(false);
+            }
+
+            @Override
+            public void rollback(final TransactionStatus status) {
+                steps.add("rollback");
+                TransactionSynchronizationManager.setActualTransactionActive(false);
+            }
+        };
+        MockAbstractShenyuClientRegisterServiceImpl service = org.mockito.Mockito.spy(abstractShenyuClientRegisterService);
+        ReflectionTestUtils.setField(service, "transactionManager", transactionManager);
+        PluginDO plugin = new PluginDO();
+        plugin.setId("1");
+        plugin.setName(PluginEnum.GRPC.getName());
+        when(pluginMapper.selectByName(PluginEnum.GRPC.getName())).thenReturn(plugin);
+        NamespacePluginVO relation = new NamespacePluginVO();
+        relation.setPluginId("1");
+        relation.setNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
+        when(namespacePluginRelMapper.selectByPluginIdAndNamespaceId("1", SYS_DEFAULT_NAMESPACE_ID)).thenReturn(relation);
+        SelectorDO selector = mock(SelectorDO.class);
+        when(selectorMapper.findByNameAndPluginNameAndNamespaceIdForUpdate("/service", "grpc", SYS_DEFAULT_NAMESPACE_ID)).thenReturn(selector);
+        when(selectorService.buildByNameAndPluginNameAndNamespaceId("/service", "grpc", SYS_DEFAULT_NAMESPACE_ID)).thenReturn(new SelectorData());
+        when(selectorService.updateSelectiveForRegistration(selector)).thenAnswer(invocation -> {
+            assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
+            steps.add("selector");
+            return 1;
+        });
+        doAnswer(invocation -> {
+            assertTrue(TransactionSynchronizationManager.isActualTransactionActive());
+            steps.add("discovery");
+            return null;
+        }).when(service).doDiscoveryLocal(any(), any(), any());
+        URIRegisterDTO uri = URIRegisterDTO.builder().host("127.0.0.1").port(8080).namespaceId(SYS_DEFAULT_NAMESPACE_ID).build();
+
+        assertEquals(ShenyuResultMessage.SUCCESS, service.doRegisterURI("/service", Collections.singletonList(uri), SYS_DEFAULT_NAMESPACE_ID));
+
+        assertEquals(List.of("begin", "selector", "discovery", "commit"), steps);
+    }
+
+    @Test
+    public void admissionUpdatesUseFencingTransactionAndNewRegistrationClearsBothMarkers() {
+        SelectorDO selector = new SelectorDO();
+        selector.setId("selector-1");
+        selector.setSelectorName("/service");
+        selector.setNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
+        when(selectorService.findByNameAndPluginNameAndNamespaceIdForUpdate("/service", "grpc", SYS_DEFAULT_NAMESPACE_ID)).thenReturn(selector);
+        when(selectorMapper.findByNameAndPluginNameAndNamespaceIdForUpdate("/service", "grpc", SYS_DEFAULT_NAMESPACE_ID)).thenReturn(selector);
+        URIRegisterDTO uri = URIRegisterDTO.builder().host("127.0.0.1").port(8080).namespaceId(SYS_DEFAULT_NAMESPACE_ID).build();
+
+        assertEquals(ShenyuResultMessage.SUCCESS, abstractShenyuClientRegisterService.doNotReady("/service", Collections.singletonList(uri), SYS_DEFAULT_NAMESPACE_ID));
+        verify(discoveryUpstreamService).markNotReadyBySelectorIdAndUrl("selector-1", "127.0.0.1:8080", true);
+        assertEquals(ShenyuResultMessage.SUCCESS, abstractShenyuClientRegisterService.doReady("/service", Collections.singletonList(uri), SYS_DEFAULT_NAMESPACE_ID));
+        verify(discoveryUpstreamService).markReadyBySelectorIdAndUrl("selector-1", "127.0.0.1:8080");
+        PluginDO plugin = new PluginDO();
+        plugin.setId("1");
+        plugin.setName(PluginEnum.GRPC.getName());
+        when(pluginMapper.selectByName(PluginEnum.GRPC.getName())).thenReturn(plugin);
+        NamespacePluginVO relation = new NamespacePluginVO();
+        relation.setPluginId("1");
+        relation.setNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
+        when(namespacePluginRelMapper.selectByPluginIdAndNamespaceId("1", SYS_DEFAULT_NAMESPACE_ID)).thenReturn(relation);
+        when(selectorService.buildByNameAndPluginNameAndNamespaceId("/service", "grpc", SYS_DEFAULT_NAMESPACE_ID)).thenReturn(new SelectorData());
+        when(selectorService.updateSelectiveForRegistration(any())).thenReturn(1);
+        assertEquals(ShenyuResultMessage.SUCCESS, abstractShenyuClientRegisterService.doRegisterURI("/service", Collections.singletonList(uri), SYS_DEFAULT_NAMESPACE_ID));
+        verify(discoveryUpstreamService).markReadyBySelectorIdAndUrl("selector-1", "127.0.0.1:8080");
+    }
+
+    @Test
+    public void testCheckNamespacePluginRelWhenPluginMissing() {
+        String pluginName = "missing-plugin";
+
+        IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
+                () -> abstractShenyuClientRegisterService.checkNamespacePluginRel(SYS_DEFAULT_NAMESPACE_ID, pluginName));
+
+        assertEquals("missing-plugin plugin not enabled for current namespace or plugin not exist for namespaceId: "
+                + SYS_DEFAULT_NAMESPACE_ID, exception.getMessage());
     }
 
     @Test
@@ -223,12 +354,35 @@ public final class AbstractShenyuClientRegisterServiceImplTest {
         assertEquals("Selector_Id", ruleDTO.getSelectorId());
         assertEquals("Context_Path", ruleDTO.getName());
         assertTrue(ruleDTO.getEnabled());
-        assertTrue(ruleDTO.getLoged());
+        assertTrue(ruleDTO.getLogged());
         assertEquals(1, ruleDTO.getSort());
         assertEquals("Rule_Handler", ruleDTO.getHandle());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testLocalDiscoveryPublishesOnlyAfterCommit(final boolean committed) {
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            abstractShenyuClientRegisterService.publishLocal(SelectorDO.builder().id("selector").namespaceId(SYS_DEFAULT_NAMESPACE_ID).build());
+            verify(eventPublisher, never()).publishEvent(any(DataChangedEvent.class));
+            if (committed) {
+                TransactionSynchronizationManager.getSynchronizations().forEach(TransactionSynchronization::afterCommit);
+            } else {
+                TransactionSynchronizationManager.getSynchronizations().forEach(sync -> sync.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK));
+            }
+            verify(eventPublisher, times(committed ? 1 : 0)).publishEvent(any(DataChangedEvent.class));
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
     static class MockAbstractShenyuClientRegisterServiceImpl extends AbstractShenyuClientRegisterServiceImpl {
+
+        void publishLocal(final SelectorDO selector) {
+            super.doDiscoveryLocal(selector, "grpc", Collections.emptyList());
+        }
+
 
         @Override
         protected String selectorHandler(final MetaDataRegisterDTO metaDataDTO) {

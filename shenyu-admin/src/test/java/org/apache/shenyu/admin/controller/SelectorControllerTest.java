@@ -36,6 +36,7 @@ import org.apache.shenyu.common.enums.MatchModeEnum;
 import org.apache.shenyu.common.enums.SelectorTypeEnum;
 import org.apache.shenyu.common.utils.DateUtils;
 import org.apache.shenyu.common.utils.GsonUtils;
+import org.apache.shiro.authz.UnauthorizedException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -58,6 +59,7 @@ import static org.apache.shenyu.common.constant.Constants.SYS_DEFAULT_NAMESPACE_
 import static org.hamcrest.core.Is.is;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -125,7 +127,7 @@ public final class SelectorControllerTest {
                 .name("test123")
                 .continued(true)
                 .type(1)
-                .loged(true)
+                .logged(true)
                 .enabled(true)
                 .matchRestful(false)
                 .pluginId("2")
@@ -155,7 +157,7 @@ public final class SelectorControllerTest {
                 .name("test123")
                 .continued(true)
                 .type(1)
-                .loged(true)
+                .logged(true)
                 .enabled(true)
                 .matchRestful(false)
                 .pluginId("2")
@@ -203,7 +205,7 @@ public final class SelectorControllerTest {
         when(namespaceMapper.existed(SYS_DEFAULT_NAMESPACE_ID)).thenReturn(true);
         given(this.selectorService.findById("1")).willReturn(selectorVO);
 
-        this.mockMvc.perform(MockMvcRequestBuilders.get("/selector/{id}/", "1"))
+        this.mockMvc.perform(MockMvcRequestBuilders.get("/selector/{id}", "1"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.message", is(ShenyuResultMessage.DETAIL_SUCCESS)))
                 .andExpect(jsonPath("$.data.id", is(selectorVO.getId())))
@@ -217,7 +219,7 @@ public final class SelectorControllerTest {
                 .name("test123")
                 .continued(true)
                 .type(1)
-                .loged(true)
+                .logged(true)
                 .enabled(true)
                 .matchRestful(false)
                 .pluginId("2")
@@ -240,5 +242,19 @@ public final class SelectorControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.message", is(ShenyuResultMessage.ENABLE_SUCCESS)))
                 .andReturn();
+    }
+
+    @Test
+    public void shouldReturnNoPermissionMessageWhenDenied() throws Exception {
+        doThrow(new UnauthorizedException()).when(this.selectorService).enabledByIdsAndNamespaceId(any(), any(), any());
+        BatchCommonDTO batchCommonDTO = new BatchCommonDTO();
+        batchCommonDTO.setIds(Collections.singletonList("1"));
+        batchCommonDTO.setEnabled(false);
+        batchCommonDTO.setNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
+        this.mockMvc.perform(MockMvcRequestBuilders.post("/selector/batchEnabled")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(GsonUtils.getInstance().toJson(batchCommonDTO)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.message", is(ShenyuResultMessage.TOKEN_HAS_NO_PERMISSION)));
     }
 }

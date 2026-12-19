@@ -18,22 +18,30 @@
 package org.apache.shenyu.common.concurrent;
 
 import net.bytebuddy.agent.ByteBuddyAgent;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.lang.instrument.Instrumentation;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 
+import static org.awaitility.Awaitility.await;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Test cases for MemoryLimitedLinkedBlcokingQueue.
@@ -93,37 +101,127 @@ public class MemoryLimitedLinkedBlockingQueueTest {
     }
 
     @Test
-    public void testPut() throws InterruptedException, ExecutionException {
-        Integer testObject = 0;
-        long testObjectSize = instrumentation.getObjectSize(testObject);
-        MemoryLimitedLinkedBlockingQueue<Integer> queue = new MemoryLimitedLinkedBlockingQueue<>(2 * testObjectSize + 1, instrumentation);
-        queue.put(testObject);
-        queue.put(testObject);
-        assertEquals(2, queue.size());
-        ExecutorService executorService = Executors.newFixedThreadPool(1);
-        Future<Boolean> putResult = executorService.submit(() -> {
-            try {
-                queue.put(testObject);
-                return Boolean.TRUE;
-            } catch (InterruptedException e) {
-                return Boolean.FALSE;
-            }
-        });
-        Thread.sleep(2000);
-        queue.poll();
-        assertTrue(putResult.get());
-        assertEquals(2, queue.size());
+    void testIncreaseMemoryLimitWakesEligibleProducer() throws Exception {
+        Instrumentation sizedInstrumentation = mock(Instrumentation.class);
+        Object small = new Object();
+        Object large = new Object();
+        when(sizedInstrumentation.getObjectSize(small)).thenReturn(20L);
+        when(sizedInstrumentation.getObjectSize(large)).thenReturn(50L);
+        MemoryLimitedLinkedBlockingQueue<Object> queue = new MemoryLimitedLinkedBlockingQueue<>(41, sizedInstrumentation);
+        queue.put(small);
+        queue.put(small);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        assertAll(
+                () -> {
+                    try {
+                        final Future<Boolean> largePut = executor.submit(() -> {
+                            queue.put(large);
+                            return true;
+                        });
+                        awaitWaitingProducers(queue, 1);
+                        final Future<Boolean> smallPut = executor.submit(() -> {
+                            queue.put(small);
+                            return true;
+                        });
+                        awaitWaitingProducers(queue, 2);
+
+                        queue.setMemoryLimit(61);
+
+                        assertTrue(smallPut.get(5, TimeUnit.SECONDS));
+                        awaitWaitingProducers(queue, 1);
+                        assertFalse(largePut.isDone());
+                        assertEquals(60, queue.getCurrentMemory());
+                        assertEquals(3, queue.size());
+                    } finally {
+                        executor.shutdownNow();
+                    }
+                },
+                () -> assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS)));
     }
 
     @Test
-    void testTake() throws InterruptedException, ExecutionException {
-        MemoryLimitedLinkedBlockingQueue<Runnable> queue = new MemoryLimitedLinkedBlockingQueue<>(instrumentation);
-        ExecutorService executorService = Executors.newFixedThreadPool(1);
-        Future<Runnable> takeResult = executorService.submit(queue::take);
-        Thread.sleep(2000);
-        queue.put(() -> { });
-        takeResult.get();
-        assertEquals(0, queue.size());
+    void testClearAfterShrinkingMemoryLimitWakesEligibleProducer() throws Exception {
+        Instrumentation sizedInstrumentation = mock(Instrumentation.class);
+        Object small = new Object();
+        Object large = new Object();
+        when(sizedInstrumentation.getObjectSize(small)).thenReturn(20L);
+        when(sizedInstrumentation.getObjectSize(large)).thenReturn(50L);
+        MemoryLimitedLinkedBlockingQueue<Object> queue = new MemoryLimitedLinkedBlockingQueue<>(61, sizedInstrumentation);
+        queue.put(small);
+        queue.put(small);
+        queue.setMemoryLimit(21);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        assertAll(
+                () -> {
+                    try {
+                        final Future<Boolean> largePut = executor.submit(() -> {
+                            queue.put(large);
+                            return true;
+                        });
+                        awaitWaitingProducers(queue, 1);
+                        final Future<Boolean> smallPut = executor.submit(() -> {
+                            queue.put(small);
+                            return true;
+                        });
+                        awaitWaitingProducers(queue, 2);
+
+                        queue.clear();
+
+                        assertTrue(smallPut.get(5, TimeUnit.SECONDS));
+                        awaitWaitingProducers(queue, 1);
+                        assertFalse(largePut.isDone());
+                        assertEquals(20, queue.getCurrentMemory());
+                        assertEquals(1, queue.size());
+                    } finally {
+                        executor.shutdownNow();
+                    }
+                },
+                () -> assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS)));
+    }
+
+    @Test
+    public void testPut() throws Exception {
+        Integer first = 0;
+        Integer second = 1;
+        long objectSize = instrumentation.getObjectSize(first);
+        MemoryLimitedLinkedBlockingQueue<Integer> queue = new MemoryLimitedLinkedBlockingQueue<>(objectSize + 1, instrumentation);
+        assertTrue(queue.offer(first));
+
+        FutureTask<Void> put = new FutureTask<>(() -> {
+            queue.put(second);
+            return null;
+        });
+        Thread producer = new Thread(put);
+        producer.setDaemon(true);
+        producer.start();
+        try {
+            await().atMost(5, TimeUnit.SECONDS).until(() -> producer.getState() == Thread.State.WAITING);
+            assertEquals(first, queue.poll());
+            put.get(5, TimeUnit.SECONDS);
+            assertEquals(second, queue.poll());
+        } finally {
+            put.cancel(true);
+            producer.join(TimeUnit.SECONDS.toMillis(5));
+        }
+    }
+
+    @Test
+    void testTake() throws Exception {
+        MemoryLimitedLinkedBlockingQueue<Object> queue = new MemoryLimitedLinkedBlockingQueue<>(instrumentation);
+        Object item = new Object();
+        FutureTask<Object> take = new FutureTask<>(queue::take);
+        Thread consumer = new Thread(take);
+        consumer.setDaemon(true);
+        consumer.start();
+        try {
+            await().atMost(5, TimeUnit.SECONDS).until(() -> consumer.getState() == Thread.State.WAITING);
+            assertTrue(queue.offer(item));
+            assertSame(item, take.get(5, TimeUnit.SECONDS));
+            assertEquals(0, queue.size());
+        } finally {
+            take.cancel(true);
+            consumer.join(TimeUnit.SECONDS.toMillis(5));
+        }
     }
 
     @Test
@@ -140,5 +238,19 @@ public class MemoryLimitedLinkedBlockingQueueTest {
         queue.put(testObject);
         assertTrue(queue.remove(testObject));
         assertEquals(0, queue.getCurrentMemory());
+    }
+
+    private void awaitWaitingProducers(final MemoryLimitedLinkedBlockingQueue<?> queue, final int count) throws IllegalAccessException {
+        MemoryLimiter limiter = (MemoryLimiter) FieldUtils.readField(queue, "memoryLimiter", true);
+        ReentrantLock lock = (ReentrantLock) FieldUtils.readField(limiter, "acquireLock", true);
+        Condition condition = (Condition) FieldUtils.readField(limiter, "notLimited", true);
+        await().atMost(5, TimeUnit.SECONDS).until(() -> {
+            lock.lock();
+            try {
+                return lock.getWaitQueueLength(condition) == count;
+            } finally {
+                lock.unlock();
+            }
+        });
     }
 }

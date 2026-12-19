@@ -18,7 +18,10 @@
 package org.apache.shenyu.plugin.logging.elasticsearch.client;
 
 import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.elasticsearch._types.ElasticsearchException;
+import co.elastic.clients.elasticsearch.core.BulkResponse;
 import co.elastic.clients.elasticsearch.core.bulk.BulkOperation;
+import co.elastic.clients.elasticsearch.core.bulk.BulkResponseItem;
 import co.elastic.clients.json.jackson.JacksonJsonpMapper;
 import co.elastic.clients.transport.ElasticsearchTransport;
 import co.elastic.clients.transport.endpoints.BooleanResponse;
@@ -44,7 +47,9 @@ import java.io.IOException;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -53,6 +58,8 @@ import java.util.Objects;
 public class ElasticSearchLogCollectClient extends AbstractLogConsumeClient<ElasticSearchLogCollectConfig.ElasticSearchLogConfig, ShenyuRequestLog> {
 
     private static final Logger LOG = LoggerFactory.getLogger(ElasticSearchLogCollectClient.class);
+
+    private static final String RESOURCE_ALREADY_EXISTS_EXCEPTION = "resource_already_exists_exception";
     
     private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
 
@@ -68,9 +75,10 @@ public class ElasticSearchLogCollectClient extends AbstractLogConsumeClient<Elas
      * init elasticsearch client.
      *
      * @param config elasticsearch client config
+     * @return true if the client was initialized successfully
      */
     @Override
-    public void initClient0(@NonNull final ElasticSearchLogCollectConfig.ElasticSearchLogConfig config) {
+    public boolean initClient0(@NonNull final ElasticSearchLogCollectConfig.ElasticSearchLogConfig config) {
         RestClientBuilder builder = RestClient
                 .builder(new HttpHost(config.getHost(), Integer.parseInt(config.getPort())));
 
@@ -94,6 +102,7 @@ public class ElasticSearchLogCollectClient extends AbstractLogConsumeClient<Elas
         LogUtils.info(LOG, "init ElasticSearchLogCollectClient success");
         
         createOrUpdateIndexAlias(indexName);
+        return true;
     }
 
     /**
@@ -119,10 +128,25 @@ public class ElasticSearchLogCollectClient extends AbstractLogConsumeClient<Elas
         });
         // Bulk storage
         try {
-            client.bulk(e -> e.index(actualIndex).operations(bulkOperations));
+            BulkResponse response = client.bulk(e -> e.index(actualIndex).operations(bulkOperations));
+            if (response.errors()) {
+                logBulkFailures(actualIndex, response.items());
+            }
         } catch (Exception e) {
             LogUtils.error(LOG, "elasticsearch store logs error: ", e);
         }
+    }
+
+    private void logBulkFailures(final String actualIndex, final List<BulkResponseItem> items) {
+        Map<String, Integer> failuresByType = new LinkedHashMap<>();
+        int failed = 0;
+        for (BulkResponseItem item : items) {
+            if (Objects.nonNull(item.error())) {
+                failuresByType.merge(item.error().type(), 1, Integer::sum);
+                failed++;
+            }
+        }
+        LogUtils.warn(LOG, "Elasticsearch bulk write to {} failed for {} of {} items: {}", actualIndex, failed, items.size(), failuresByType);
     }
 
     /**
@@ -138,7 +162,7 @@ public class ElasticSearchLogCollectClient extends AbstractLogConsumeClient<Elas
         } catch (Exception e) {
             LogUtils.error(LOG, "fail to check the index exists, error:", e);
         }
-        return true;
+        return false;
     }
 
     /**
@@ -148,7 +172,18 @@ public class ElasticSearchLogCollectClient extends AbstractLogConsumeClient<Elas
      */
     public void createIndex(final String indexName) {
         try {
-            client.indices().create(c -> c.index(indexName));
+            client.indices().create(c -> c.index(indexName).mappings(mapping -> mapping
+                    // Desensitized values remain in _source without rejecting the entire log document.
+                    .properties("timeLocal", property -> property.date(date -> date.format("yyyy-MM-dd HH:mm:ss.SSS").ignoreMalformed(true)))
+                    .properties("responseContentLength", property -> property.integer(number -> number.ignoreMalformed(true)))
+                    .properties("status", property -> property.integer(number -> number.ignoreMalformed(true)))
+                    .properties("upstreamResponseTime", property -> property.long_(number -> number.ignoreMalformed(true)))));
+        } catch (ElasticsearchException e) {
+            if (RESOURCE_ALREADY_EXISTS_EXCEPTION.equals(e.error().type())) {
+                LogUtils.info(LOG, "index {} already exists", indexName);
+                return;
+            }
+            throw e;
         } catch (IOException e) {
             LogUtils.error(LOG, "create index error:", e);
         }

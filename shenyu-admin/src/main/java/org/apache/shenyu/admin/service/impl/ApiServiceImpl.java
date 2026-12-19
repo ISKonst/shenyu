@@ -18,38 +18,38 @@
 package org.apache.shenyu.admin.service.impl;
 
 import com.google.common.collect.Lists;
-import java.util.ArrayList;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
+import java.util.Objects;
 import org.apache.shenyu.admin.disruptor.RegisterClientServerDisruptorPublisher;
+import org.apache.shenyu.admin.aspect.annotation.Pageable;
 import org.apache.shenyu.admin.mapper.ApiMapper;
 import org.apache.shenyu.admin.mapper.TagMapper;
 import org.apache.shenyu.admin.mapper.TagRelationMapper;
 import org.apache.shenyu.admin.model.bean.DocItem;
 import org.apache.shenyu.admin.model.dto.ApiDTO;
 import org.apache.shenyu.admin.model.entity.ApiDO;
+import org.apache.shenyu.admin.model.entity.RuleDO;
 import org.apache.shenyu.admin.model.entity.SelectorDO;
 import org.apache.shenyu.admin.model.entity.TagDO;
 import org.apache.shenyu.admin.model.entity.TagRelationDO;
 import org.apache.shenyu.admin.model.page.CommonPager;
 import org.apache.shenyu.admin.model.page.PageResultUtils;
 import org.apache.shenyu.admin.model.query.ApiQuery;
-import org.apache.shenyu.admin.model.query.RuleQueryCondition;
 import org.apache.shenyu.admin.model.query.TagRelationQuery;
 import org.apache.shenyu.admin.model.vo.ApiVO;
-import org.apache.shenyu.admin.model.vo.RuleVO;
 import org.apache.shenyu.admin.model.vo.TagVO;
 import org.apache.shenyu.admin.service.ApiService;
-import org.apache.shenyu.common.enums.ApiSourceEnum;
-import org.apache.shenyu.common.enums.PluginEnum;
+import org.apache.shenyu.common.enums.RpcTypeEnum;
+import org.apache.shenyu.common.utils.ContextPathUtils;
 import org.apache.shenyu.common.utils.JsonUtils;
 import org.apache.shenyu.common.utils.ListUtil;
+import org.apache.shenyu.common.utils.PluginNameAdapter;
 import org.apache.shenyu.admin.service.MetaDataService;
 import org.apache.shenyu.admin.service.RuleService;
 import org.apache.shenyu.admin.service.SelectorService;
 import org.apache.shenyu.admin.utils.ShenyuResultMessage;
 import org.apache.shenyu.common.constant.AdminConstants;
-import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.common.utils.UUIDUtils;
 import org.apache.shenyu.register.common.dto.ApiDocRegisterDTO;
@@ -59,7 +59,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.Timestamp;
 import java.util.List;
+import java.util.Map;
+import java.util.Collections;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
 import static org.apache.shenyu.common.constant.Constants.SYS_DEFAULT_NAMESPACE_ID;
@@ -110,20 +113,25 @@ public class ApiServiceImpl implements ApiService {
      */
     private String update(final ApiDTO apiDTO) {
         ApiDO apiDO = ApiDO.buildApiDO(apiDTO);
+        // Source records creation provenance, including historical retired sources.
+        // The selective update must retain it even when the client supplies another value.
+        apiDO.setApiSource(null);
         final int updateRows = apiMapper.updateByPrimaryKeySelective(apiDO);
         if (updateRows > 0) {
-            if (CollectionUtils.isNotEmpty(apiDTO.getTagIds())) {
+            if (Objects.nonNull(apiDTO.getTagIds())) {
                 List<String> tagIds = apiDTO.getTagIds();
-                Timestamp currentTime = new Timestamp(System.currentTimeMillis());
-                List<TagRelationDO> tags = tagIds.stream().map(tagId -> TagRelationDO.builder()
-                    .id(UUIDUtils.getInstance().generateShortUuid())
-                    .apiId(apiDO.getId())
-                    .tagId(tagId)
-                    .dateCreated(currentTime)
-                    .dateUpdated(currentTime)
-                    .build()).collect(Collectors.toList());
                 tagRelationMapper.deleteByApiId(apiDO.getId());
-                tagRelationMapper.batchInsert(tags);
+                if (CollectionUtils.isNotEmpty(tagIds)) {
+                    Timestamp currentTime = new Timestamp(System.currentTimeMillis());
+                    List<TagRelationDO> tags = tagIds.stream().map(tagId -> TagRelationDO.builder()
+                        .id(UUIDUtils.getInstance().generateShortUuid())
+                        .apiId(apiDO.getId())
+                        .tagId(tagId)
+                        .dateCreated(currentTime)
+                        .dateUpdated(currentTime)
+                        .build()).collect(Collectors.toList());
+                    tagRelationMapper.batchInsert(tags);
+                }
             }
         }
         return ShenyuResultMessage.UPDATE_SUCCESS;
@@ -152,45 +160,56 @@ public class ApiServiceImpl implements ApiService {
                         .build()).collect(Collectors.toList());
                 tagRelationMapper.batchInsert(tags);
             }
+            register(apiDO);
         }
         return ShenyuResultMessage.CREATE_SUCCESS;
     }
 
-    private void removeRegister(final ApiDO apiDO) {
-        final String path = apiDO.getApiPath();
-        RuleQueryCondition condition = new RuleQueryCondition();
-        condition.setKeyword(path);
-        //clean rule
-        final List<RuleVO> rules = ruleService.searchByCondition(condition);
-        if (CollectionUtils.isNotEmpty(rules)) {
-            ruleService.deleteByIdsAndNamespaceId(rules.stream()
-                    .map(RuleVO::getId)
-                    .distinct()
-                    // todo:[To be refactored with namespace]  Temporarily  hardcode
-                    .collect(Collectors.toList()), SYS_DEFAULT_NAMESPACE_ID);
-        }
-        //clean selector
-        List<SelectorDO> selectorDOList = selectorService.findByNameAndPluginNamesAndNamespaceId(apiDO.getContextPath(), PluginEnum.getUpstreamNames(), SYS_DEFAULT_NAMESPACE_ID);
-        ArrayList<String> selectorIds = Lists.newArrayList();
-        Optional.ofNullable(selectorDOList).orElseGet(ArrayList::new).stream().forEach(selectorDO -> {
-            final String selectorId = selectorDO.getId();
-            final List<RuleData> data = ruleService.findBySelectorId(selectorId);
-            if (CollectionUtils.isEmpty(data)) {
-                selectorIds.add(selectorId);
-            }
-        });
-        if (CollectionUtils.isNotEmpty(selectorIds)) {
-            // todo:[To be refactored with namespace]  Temporarily  hardcode
-            selectorService.deleteByNamespaceId(selectorIds, SYS_DEFAULT_NAMESPACE_ID);
-        }
-        //clean metadata
-        Optional.ofNullable(metaDataService.findByPathAndNamespaceId(path, SYS_DEFAULT_NAMESPACE_ID))
+    private void removeRegister(final ApiDO apiDO,
+                                final BiConsumer<List<String>, String> ruleRemover,
+                                final BiConsumer<List<String>, String> selectorRemover) {
+        removeRegisteredRoute(apiDO, ruleRemover, selectorRemover);
+        Optional.ofNullable(metaDataService.findByPathAndNamespaceId(apiDO.getApiPath(), SYS_DEFAULT_NAMESPACE_ID))
                 .ifPresent(metaDataDO -> metaDataService.deleteByIdsAndNamespaceId(Lists.newArrayList(metaDataDO.getId()), SYS_DEFAULT_NAMESPACE_ID));
+    }
+
+    private void removeRegisteredRoute(final ApiDO apiDO,
+                                       final BiConsumer<List<String>, String> ruleRemover,
+                                       final BiConsumer<List<String>, String> selectorRemover) {
+        final String contextPath = apiDO.getContextPath();
+        final String rpcType = apiDO.getRpcType();
+        // AI does not use this registration path; the adapter would otherwise fall back to Divide.
+        final boolean supportsRegistration = RpcTypeEnum.acquireSupports().stream()
+                .anyMatch(type -> type != RpcTypeEnum.AI && type.getName().equals(rpcType));
+        if (StringUtils.isBlank(contextPath) || !supportsRegistration) {
+            return;
+        }
+        final SelectorDO selector = selectorService.findByNameAndPluginNameAndNamespaceId(
+                ContextPathUtils.buildContextPath(contextPath, null), PluginNameAdapter.rpcTypeAdapter(rpcType), SYS_DEFAULT_NAMESPACE_ID);
+        if (Objects.isNull(selector)) {
+            return;
+        }
+        final String selectorId = selector.getId();
+        final String path = apiDO.getApiPath();
+        final List<String> ruleIds = ruleService.listBySelectorIdAndName(selectorId, path).stream()
+                .filter(rule -> Objects.equals(path, rule.getRuleName()))
+                .map(RuleDO::getId)
+                .toList();
+        if (ruleIds.isEmpty()) {
+            return;
+        }
+        ruleRemover.accept(ruleIds, SYS_DEFAULT_NAMESPACE_ID);
+        if (!ruleService.hasRulesForSelector(selectorId)) {
+            selectorRemover.accept(List.of(selectorId), SYS_DEFAULT_NAMESPACE_ID);
+        }
     }
 
     private void register(final ApiDO apiDO) {
         //register selector/rule/metadata if necessary
         final ApiDocRegisterDTO.ApiExt ext = GsonUtils.getInstance().fromJson(apiDO.getExt(), ApiDocRegisterDTO.ApiExt.class);
+        if (Objects.isNull(ext) || StringUtils.isBlank(apiDO.getContextPath())) {
+            return;
+        }
         RegisterClientServerDisruptorPublisher publisher = RegisterClientServerDisruptorPublisher.getInstance();
         final String contextPath = apiDO.getContextPath();
         final String path = apiDO.getApiPath();
@@ -211,6 +230,7 @@ public class ApiServiceImpl implements ApiService {
                 .parameterTypes(ext.getParameterTypes())
                 .rpcExt(ext.getRpcExt())
                 .rpcType(apiDO.getRpcType())
+                .namespaceId(SYS_DEFAULT_NAMESPACE_ID)
                 .enabled(true)
                 .build());
     }
@@ -228,6 +248,8 @@ public class ApiServiceImpl implements ApiService {
         final int deleteRows = this.apiMapper.deleteByIds(apiIds);
         if (deleteRows > 0) {
             tagRelationMapper.deleteByApiIds(apiIds);
+            // a user deletion goes through the plugin data permission checks of the selector and rule services
+            apis.forEach(api -> removeRegister(api, ruleService::deleteByIdsAndNamespaceId, selectorService::deleteByNamespaceId));
         }
         return StringUtils.EMPTY;
     }
@@ -243,12 +265,14 @@ public class ApiServiceImpl implements ApiService {
                 tagVOs = tagDOS.stream().map(TagVO::buildTagVO).collect(Collectors.toList());
             }
             ApiVO apiVO = ApiVO.buildApiVO(item, tagVOs);
-            if (apiVO.getApiSource().equals(ApiSourceEnum.SWAGGER.getValue())) {
+            if (StringUtils.isNotBlank(apiVO.getDocument())) {
                 DocItem docItem = JsonUtils.jsonToObject(apiVO.getDocument(), DocItem.class);
-                apiVO.setRequestHeaders(docItem.getRequestHeaders());
-                apiVO.setRequestParameters(docItem.getRequestParameters());
-                apiVO.setResponseParameters(docItem.getResponseParameters());
-                apiVO.setBizCustomCodeList(docItem.getBizCodeList());
+                if (Objects.nonNull(docItem)) {
+                    apiVO.setRequestHeaders(docItem.getRequestHeaders());
+                    apiVO.setRequestParameters(docItem.getRequestParameters());
+                    apiVO.setResponseParameters(docItem.getResponseParameters());
+                    apiVO.setBizCustomCodeList(docItem.getBizCodeList());
+                }
             }
             return apiVO;
 
@@ -256,18 +280,23 @@ public class ApiServiceImpl implements ApiService {
     }
 
     @Override
+    @Pageable
     public CommonPager<ApiVO> listByPage(final ApiQuery apiQuery) {
-        return PageResultUtils.result(apiQuery.getPageParameter(), () -> apiMapper.selectByQuery(apiQuery)
-                .stream().map(item -> {
-                    List<TagRelationDO> tagRelations = tagRelationMapper.selectByQuery(TagRelationQuery.builder().apiId(item.getId()).build());
-                    List<String> tagIds = tagRelations.stream().map(TagRelationDO::getTagId).collect(Collectors.toList());
-                    List<TagVO> tagVOS = Lists.newArrayList();
-                    if (CollectionUtils.isNotEmpty(tagIds)) {
-                        List<TagDO> tagDOS = tagMapper.selectByIds(tagIds);
-                        tagVOS = tagDOS.stream().map(TagVO::buildTagVO).collect(Collectors.toList());
-                    }
-                    return ApiVO.buildApiVO(item, tagVOS);
-                }).collect(Collectors.toList()));
+        List<ApiDO> apis = apiMapper.selectByQuery(apiQuery);
+        if (apis.isEmpty()) {
+            return PageResultUtils.result(apiQuery.getPageParameter(), Collections::emptyList);
+        }
+        List<String> apiIds = apis.stream().map(ApiDO::getId).collect(Collectors.toList());
+        List<TagRelationDO> relations = tagRelationMapper.selectByApiIds(apiIds);
+        List<String> tagIds = relations.stream().map(TagRelationDO::getTagId).filter(Objects::nonNull).distinct().collect(Collectors.toList());
+        Map<String, TagVO> tags = tagIds.isEmpty() ? Collections.emptyMap() : tagMapper.selectByIds(tagIds).stream()
+                .collect(Collectors.toMap(TagDO::getId, TagVO::buildTagVO));
+        Map<String, List<TagRelationDO>> relationsByApi = relations.stream().collect(Collectors.groupingBy(TagRelationDO::getApiId));
+        return PageResultUtils.result(apiQuery.getPageParameter(), () -> apis.stream().map(api -> {
+            List<TagVO> apiTags = relationsByApi.getOrDefault(api.getId(), Collections.emptyList()).stream()
+                    .map(TagRelationDO::getTagId).distinct().map(tags::get).filter(Objects::nonNull).collect(Collectors.toList());
+            return ApiVO.buildApiVO(api, apiTags);
+        }).collect(Collectors.toList()));
     }
 
     @Override
@@ -279,6 +308,8 @@ public class ApiServiceImpl implements ApiService {
             final int deleteRows = this.apiMapper.deleteByIds(apiIds);
             if (deleteRows > 0) {
                 tagRelationMapper.deleteByApiIds(apiIds);
+                // registration has no login user, so it uses the unchecked registration deletes
+                apiDOs.forEach(api -> removeRegister(api, ruleService::deleteForRegistration, selectorService::deleteForRegistration));
             }
             return deleteRows;
         }

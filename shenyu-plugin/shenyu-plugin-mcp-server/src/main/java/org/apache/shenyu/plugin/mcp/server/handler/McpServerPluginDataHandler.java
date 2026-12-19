@@ -40,10 +40,14 @@ import org.apache.shenyu.plugin.mcp.server.utils.JsonSchemaUtil;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * The type McpServer plugin data handler.
+ * Handler mutations are serialized before calling the manager, whose tool registration blocks.
  */
 public class McpServerPluginDataHandler implements PluginDataHandler {
 
@@ -53,13 +57,17 @@ public class McpServerPluginDataHandler implements PluginDataHandler {
     public static final Supplier<CommonHandleCache<String, ShenyuMcpServerTool>> CACHED_TOOL = new BeanHolder<>(
             CommonHandleCache::new);
 
-    private static final String DEFAULT_MESSAGE_ENDPOINT = "{\"messageEndpoint\":\"/message\"}";
-
     private static final String SLASH = "/";
 
     private static final String STAR = "/**";
+    
+    private static final String STREAMABLE_HTTP_PATH = "/streamablehttp";
 
     private final ShenyuMcpServerManager shenyuMcpServerManager;
+
+    private final ConcurrentMap<String, RuleData> rules = new ConcurrentHashMap<>();
+
+    private final ConcurrentMap<String, ToolRegistration> registrations = new ConcurrentHashMap<>();
 
     public McpServerPluginDataHandler(
             final ShenyuMcpServerManager shenyuMcpServerManager) {
@@ -67,7 +75,7 @@ public class McpServerPluginDataHandler implements PluginDataHandler {
     }
 
     @Override
-    public void handlerSelector(final SelectorData selectorData) {
+    public synchronized void handlerSelector(final SelectorData selectorData) {
         if (Objects.isNull(selectorData) || Objects.isNull(selectorData.getId())) {
             return;
         }
@@ -76,24 +84,56 @@ public class McpServerPluginDataHandler implements PluginDataHandler {
             return;
         }
 
-        // Get the URI from selector data
-        String uri = selectorData.getConditionList().stream()
-                .filter(condition -> Constants.URI.equals(condition.getParamType()))
-                .map(ConditionData::getParamValue)
-                .findFirst()
-                .orElse(null);
-
-        String path = StringUtils.removeEnd(uri, SLASH);
-        path = StringUtils.removeEnd(path, STAR);
-        ShenyuMcpServer shenyuMcpServer = GsonUtils.getInstance().fromJson(StringUtils.isBlank(selectorData.getHandle()) ? DEFAULT_MESSAGE_ENDPOINT : selectorData.getHandle(), ShenyuMcpServer.class);
+        String uri = extractSelectorUri(selectorData);
+        if (StringUtils.isBlank(uri)) {
+            return;
+        }
+        String path = normalizeSelectorPath(uri);
+        if (StringUtils.isBlank(path)) {
+            return;
+        }
+        ShenyuMcpServer shenyuMcpServer = StringUtils.isBlank(selectorData.getHandle())
+                ? ShenyuMcpServer.newInstance()
+                : GsonUtils.getInstance().fromJson(selectorData.getHandle(), ShenyuMcpServer.class);
+        // a handle which names no message endpoint takes the default one, as a blank handle does: the plugin
+        // compares the request URI with the endpoint, which fails for null and matches every URI when blank
+        if (StringUtils.isBlank(shenyuMcpServer.getMessageEndpoint())) {
+            shenyuMcpServer.setMessageEndpoint(ShenyuMcpServer.DEFAULT_MESSAGE_ENDPOINT);
+        }
         shenyuMcpServer.setPath(path);
+        // when the selector moves to another path, close the server registered for the old
+        // one, otherwise its routes and transports stay alive under the previous endpoint
+        ShenyuMcpServer previousServer = CACHED_SERVER.get().obtainHandle(selectorData.getId());
+        final boolean pathMoved = Objects.nonNull(previousServer) && StringUtils.isNotBlank(previousServer.getPath())
+                && !previousServer.getPath().equals(path);
+        // when only the message endpoint changed, the transport keeps advertising the old
+        // one (it is built at construction and immutable), so the server must be rebuilt
+        // around the new endpoint; existing SSE sessions end and clients reconnect (#8044)
+        final boolean endpointMoved = Objects.nonNull(previousServer) && !pathMoved
+                && !Objects.equals(previousServer.getMessageEndpoint(), shenyuMcpServer.getMessageEndpoint());
+        // removal is idempotent, so it must not be gated on the manager still knowing
+        // the previous path: a server that escaped a previous teardown would otherwise
+        // keep advertising the stale endpoint (#8044)
+        if ((pathMoved || endpointMoved) && StringUtils.isNotBlank(previousServer.getPath())) {
+            shenyuMcpServerManager.removeMcpServer(previousServer.getPath());
+        }
         CACHED_SERVER.get().cachedHandle(
                 selectorData.getId(),
                 shenyuMcpServer);
         String messageEndpoint = shenyuMcpServer.getMessageEndpoint();
+        final boolean serverCreated = !shenyuMcpServerManager.hasMcpServer(path);
         // Get or create McpServer for this URI
-        if (StringUtils.isNotBlank(uri) && !shenyuMcpServerManager.hasMcpServer(uri)) {
-            shenyuMcpServerManager.getOrCreateMcpServerTransport(uri, messageEndpoint);
+        if (serverCreated) {
+            shenyuMcpServerManager.getOrCreateMcpServerTransport(path, messageEndpoint);
+        }
+        if (StringUtils.isNotBlank(path)) {
+            shenyuMcpServerManager.getOrCreateStreamableHttpTransport(path + STREAMABLE_HTTP_PATH);
+        }
+
+        // Sync groups can arrive in either order after restart. Replay rules once their server exists.
+        if (serverCreated || pathMoved || endpointMoved) {
+            rules.values().stream().filter(rule -> selectorData.getId().equals(rule.getSelectorId()))
+                    .forEach(this::registerTool);
         }
 
         // the update is also need to clean, but there is no way to
@@ -102,68 +142,217 @@ public class McpServerPluginDataHandler implements PluginDataHandler {
     }
 
     @Override
-    public void removeSelector(final SelectorData selectorData) {
+    public synchronized void removeSelector(final SelectorData selectorData) {
+        if (Objects.isNull(selectorData) || Objects.isNull(selectorData.getId())) {
+            return;
+        }
         UpstreamCacheManager.getInstance().removeByKey(selectorData.getId());
         MetaDataCache.getInstance().clean();
         CACHED_TOOL.get().removeHandle(CacheKeyUtils.INST.getKey(selectorData.getId(), Constants.DEFAULT_RULE));
+        List<RuleData> removedRules = rules.values().stream().filter(rule -> selectorData.getId().equals(rule.getSelectorId()))
+                .collect(Collectors.toList());
+        removedRules.forEach(rule -> {
+            rules.remove(rule.getId());
+            registrations.remove(rule.getId());
+            CACHED_TOOL.get().removeHandle(CacheKeyUtils.INST.getKey(rule));
+        });
 
-        // Remove the McpServer for this URI
-        // First try to get URI from handle, then from condition list
-        String uri = selectorData.getHandle();
-        if (StringUtils.isBlank(uri)) {
-            // Try to get URI from condition list
-            uri = selectorData.getConditionList().stream()
-                    .filter(condition -> Constants.URI.equals(condition.getParamType()))
-                    .map(ConditionData::getParamValue)
-                    .findFirst()
-                    .orElse(null);
-        }
+        String path = normalizeSelectorPath(extractSelectorUri(selectorData));
 
         CACHED_SERVER.get().removeHandle(selectorData.getId());
 
-        if (StringUtils.isNotBlank(uri) && shenyuMcpServerManager.hasMcpServer(uri)) {
-            shenyuMcpServerManager.removeMcpServer(uri);
+        if (StringUtils.isNotBlank(path) && shenyuMcpServerManager.hasMcpServer(path)) {
+            shenyuMcpServerManager.removeMcpServer(path);
         }
     }
 
     @Override
-    public void handlerRule(final RuleData ruleData) {
+    public synchronized void handlerRule(final RuleData ruleData) {
+        if (Objects.isNull(ruleData)) {
+            return;
+        }
+        if (Objects.nonNull(ruleData.getId())) {
+            RuleData previous = rules.get(ruleData.getId());
+            RuleData snapshot = RuleData.builder().id(ruleData.getId()).selectorId(ruleData.getSelectorId())
+                    .name(ruleData.getName()).enabled(ruleData.getEnabled()).handle(ruleData.getHandle()).build();
+            // an enabled -> disabled update arrives here, not through removeRule, so the tool
+            // registered while the rule was enabled has to be revoked explicitly
+            if (isRegistered(previous) && Boolean.FALSE.equals(snapshot.getEnabled())) {
+                unregisterTool(previous);
+                MetaDataCache.getInstance().clean();
+            }
+            registerTool(snapshot);
+            rules.put(snapshot.getId(), snapshot);
+            return;
+        }
+        registerTool(ruleData);
+    }
+
+    private boolean isRegistered(final RuleData ruleData) {
+        return Objects.nonNull(ruleData) && !Boolean.FALSE.equals(ruleData.getEnabled());
+    }
+
+    private void registerTool(final RuleData ruleData) {
+        if (Boolean.FALSE.equals(ruleData.getEnabled())) {
+            return;
+        }
         Optional.ofNullable(ruleData.getHandle()).ifPresent(s -> {
             ShenyuMcpServerTool mcpServerTool = GsonUtils.getInstance().fromJson(s, ShenyuMcpServerTool.class);
-            CACHED_TOOL.get().cachedHandle(CacheKeyUtils.INST.getKey(ruleData), mcpServerTool);
-            // the update is also need to clean, but there is no way to
-            // distinguish between crate and update, so it is always clean
-            MetaDataCache.getInstance().clean();
-
             List<McpServerToolParameter> parameters = mcpServerTool.getParameters();
 
             // Create JSON schema from parameters
             String inputSchema = JsonSchemaUtil.createParameterSchema(parameters);
             ShenyuMcpServer server = CACHED_SERVER.get().obtainHandle(ruleData.getSelectorId());
-            if (Objects.nonNull(server)) {
-                shenyuMcpServerManager.addTool(server.getPath(),
-                        StringUtils.isBlank(mcpServerTool.getName()) ? ruleData.getName()
-                                : mcpServerTool.getName(),
+            if (Objects.nonNull(server) && StringUtils.isNotBlank(server.getPath())) {
+                String toolName = effectiveToolName(ruleData, mcpServerTool);
+                revokeRenamedRegistration(ruleData.getId(), server.getPath(), toolName);
+                shenyuMcpServerManager.addTool(server.getPath(), toolName,
                         mcpServerTool.getDescription(),
                         mcpServerTool.getRequestConfig(),
                         inputSchema);
+                trackRegistration(ruleData, server.getPath(), toolName);
             }
+            CACHED_TOOL.get().cachedHandle(CacheKeyUtils.INST.getKey(ruleData), mcpServerTool);
+            // An update can change the metadata used by the tool.
+            MetaDataCache.getInstance().clean();
+        });
+    }
+
+    /**
+     * Revoke the registration applied for this rule when its effective server path or tool name
+     * changed, so a rename or a move does not leave the previous name registered next to the new
+     * one. The applied identity is tracked separately from the newest desired rule definition.
+     *
+     * @param ruleId     the rule id
+     * @param serverPath the server path the rule resolves to now
+     * @param toolName   the effective tool name now
+     */
+    private void revokeRenamedRegistration(final String ruleId, final String serverPath, final String toolName) {
+        if (Objects.isNull(ruleId)) {
+            return;
+        }
+        ToolRegistration applied = registrations.get(ruleId);
+        if (Objects.nonNull(applied) && !applied.hasIdentity(serverPath, toolName)) {
+            removeTrackedRegistration(ruleId);
+        }
+    }
+
+    private void trackRegistration(final RuleData ruleData, final String serverPath, final String toolName) {
+        if (Objects.nonNull(ruleData.getId()) && StringUtils.isNotBlank(toolName)) {
+            registrations.put(ruleData.getId(), new ToolRegistration(ruleData.getSelectorId(), serverPath, toolName));
+        }
+    }
+
+    private boolean removeTrackedRegistration(final String ruleId) {
+        ToolRegistration applied = Objects.isNull(ruleId) ? null : registrations.get(ruleId);
+        if (Objects.isNull(applied)) {
+            return false;
+        }
+        if (StringUtils.isNotBlank(applied.getToolName())) {
+            shenyuMcpServerManager.removeTool(applied.getServerPath(), applied.getToolName());
+        }
+        registrations.remove(ruleId);
+        CACHED_TOOL.get().removeHandle(CacheKeyUtils.INST.getKey(applied.getSelectorId(), ruleId));
+        return true;
+    }
+
+    private String effectiveToolName(final RuleData ruleData, final ShenyuMcpServerTool tool) {
+        return StringUtils.isBlank(tool.getName()) ? ruleData.getName() : tool.getName();
+    }
+
+    /**
+     * Revoke whatever this rule has registered. The applied identity is authoritative because a
+     * renamed or moved rule no longer matches what an incoming handle describes; the passed rule
+     * data is only a fallback for rules that were never registered against a server.
+     *
+     * @param ruleData the rule to revoke
+     */
+    private void unregisterTool(final RuleData ruleData) {
+        if (removeTrackedRegistration(ruleData.getId())) {
+            return;
+        }
+        Optional.ofNullable(ruleData.getHandle()).ifPresent(s -> {
+            ShenyuMcpServerTool mcpServerTool = GsonUtils.getInstance().fromJson(s, ShenyuMcpServerTool.class);
+            ShenyuMcpServer server = CACHED_SERVER.get().obtainHandle(ruleData.getSelectorId());
+            if (Objects.nonNull(server) && StringUtils.isNotBlank(server.getPath())) {
+                shenyuMcpServerManager.removeTool(server.getPath(), effectiveToolName(ruleData, mcpServerTool));
+            }
+            CACHED_TOOL.get().removeHandle(CacheKeyUtils.INST.getKey(ruleData));
         });
     }
 
     @Override
-    public void removeRule(final RuleData ruleData) {
-        Optional.ofNullable(ruleData.getHandle()).ifPresent(s -> {
-            CACHED_TOOL.get().removeHandle(CacheKeyUtils.INST.getKey(ruleData));
-            ShenyuMcpServer server = CACHED_SERVER.get().obtainHandle(ruleData.getSelectorId());
-            shenyuMcpServerManager.removeTool(server.getPath(), ruleData.getName());
-        });
+    public synchronized void removeRule(final RuleData ruleData) {
+        if (Objects.isNull(ruleData)) {
+            return;
+        }
+        // Stop selector replay on delete even if unregistering the applied registration fails.
+        if (Objects.nonNull(ruleData.getId())) {
+            rules.remove(ruleData.getId());
+        }
+        unregisterTool(ruleData);
         MetaDataCache.getInstance().clean();
     }
 
     @Override
     public String pluginNamed() {
         return PluginEnum.MCP_SERVER.getName();
+    }
+
+    private String extractSelectorUri(final SelectorData selectorData) {
+        if (Objects.isNull(selectorData) || CollectionUtils.isEmpty(selectorData.getConditionList())) {
+            return null;
+        }
+        return selectorData.getConditionList().stream()
+                .filter(condition -> Constants.URI.equals(condition.getParamType()))
+                .map(ConditionData::getParamValue)
+                .findFirst()
+                .orElse(null);
+    }
+
+    private String normalizeSelectorPath(final String selectorUri) {
+        if (StringUtils.isBlank(selectorUri)) {
+            return selectorUri;
+        }
+        String path = StringUtils.removeEnd(selectorUri, STAR);
+        path = StringUtils.removeEnd(path, SLASH);
+        return StringUtils.defaultIfBlank(path, SLASH);
+    }
+
+    /**
+     * The registration this handler actually applied for one rule: the server path and tool name
+     * present in the SDK server, kept apart from the newest desired rule definition so a later
+     * update or deletion can tell what still has to be revoked.
+     */
+    private static final class ToolRegistration {
+
+        private final String selectorId;
+
+        private final String serverPath;
+
+        private final String toolName;
+
+        ToolRegistration(final String selectorId, final String serverPath, final String toolName) {
+            this.selectorId = selectorId;
+            this.serverPath = serverPath;
+            this.toolName = toolName;
+        }
+
+        private String getSelectorId() {
+            return selectorId;
+        }
+
+        private String getServerPath() {
+            return serverPath;
+        }
+
+        private String getToolName() {
+            return toolName;
+        }
+
+        private boolean hasIdentity(final String candidateServerPath, final String candidateToolName) {
+            return Objects.equals(serverPath, candidateServerPath) && Objects.equals(toolName, candidateToolName);
+        }
     }
 
 }

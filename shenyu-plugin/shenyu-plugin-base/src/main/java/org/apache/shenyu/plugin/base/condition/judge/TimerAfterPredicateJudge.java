@@ -20,9 +20,10 @@ package org.apache.shenyu.plugin.base.condition.judge;
 import org.apache.shenyu.common.dto.ConditionData;
 import org.apache.shenyu.common.utils.DateUtils;
 import org.apache.shenyu.spi.Join;
+import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
-import java.util.Objects;
+import java.time.format.DateTimeParseException;
 
 /**
  * Timer after predicate judge.
@@ -33,9 +34,18 @@ public class TimerAfterPredicateJudge implements PredicateJudge {
     @Override
     public Boolean judge(final ConditionData conditionData, final String realData) {
         String paramName = conditionData.getParamName();
-        if (Objects.isNull(paramName)) {
+        if (!StringUtils.hasLength(paramName)) {
             return LocalDateTime.now().isAfter(DateUtils.parseLocalDateTime(conditionData.getParamValue().trim()));
         }
-        return DateUtils.parseLocalDateTime(realData).isAfter(DateUtils.parseLocalDateTime(conditionData.getParamValue().trim()));
+        if (!StringUtils.hasLength(realData)) {
+            // PredicateJudgeFactory answers a blank request value before a judge runs; a direct caller gets the same
+            return false;
+        }
+        LocalDateTime configuredTime = DateUtils.parseLocalDateTime(conditionData.getParamValue().trim());
+        try {
+            return DateUtils.parseLocalDateTime(realData).isAfter(configuredTime);
+        } catch (DateTimeParseException e) {
+            return false;
+        }
     }
 }

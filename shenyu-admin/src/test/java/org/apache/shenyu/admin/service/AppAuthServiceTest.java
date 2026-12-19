@@ -17,9 +17,12 @@
 
 package org.apache.shenyu.admin.service;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.Lists;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.shenyu.admin.listener.DataChangedEvent;
 import org.apache.shenyu.admin.mapper.AppAuthMapper;
+import org.apache.shenyu.admin.mapper.AppAuthRequestMapper;
 import org.apache.shenyu.admin.mapper.AuthParamMapper;
 import org.apache.shenyu.admin.mapper.AuthPathMapper;
 import org.apache.shenyu.admin.model.dto.AppAuthDTO;
@@ -36,41 +39,58 @@ import org.apache.shenyu.admin.model.page.PageParameter;
 import org.apache.shenyu.admin.model.query.AppAuthQuery;
 import org.apache.shenyu.admin.model.result.ConfigImportResult;
 import org.apache.shenyu.admin.model.result.ShenyuAdminResult;
+import org.apache.shenyu.admin.model.vo.AppAuthListVO;
 import org.apache.shenyu.admin.model.vo.AppAuthVO;
 import org.apache.shenyu.admin.model.vo.AuthPathVO;
 import org.apache.shenyu.admin.service.impl.AppAuthServiceImpl;
 import org.apache.shenyu.admin.utils.ShenyuResultMessage;
 import org.apache.shenyu.common.constant.AdminConstants;
 import org.apache.shenyu.common.dto.AppAuthData;
+import org.apache.shenyu.common.enums.ConfigGroupEnum;
+import org.apache.shenyu.common.enums.DataEventTypeEnum;
 import org.apache.shenyu.common.exception.CommonErrorCode;
 import org.apache.shenyu.common.utils.SignUtils;
 import org.apache.shenyu.common.utils.UUIDUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.apache.shenyu.common.constant.Constants.SYS_DEFAULT_NAMESPACE_ID;
 
 /**
  * Test cases for AppAuthService.
@@ -93,6 +113,9 @@ public final class AppAuthServiceTest {
     @Mock
     private AuthPathMapper authPathMapper;
 
+    @Mock
+    private AppAuthRequestMapper appAuthRequestMapper;
+
     private final AppAuthDO appAuthDO = buildAppAuthDO();
 
     @Test
@@ -109,12 +132,63 @@ public final class AppAuthServiceTest {
     }
 
     @Test
+    public void testCreateOrUpdatePropagatesNamespace() {
+        AppAuthDTO dto = buildAppAuthDTO("auth-id");
+        dto.setNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
+        given(appAuthMapper.updateSelective(any())).willReturn(1);
+        assertEquals(1, appAuthService.createOrUpdate(dto));
+        verify(appAuthMapper).updateSelective(argThat(auth -> SYS_DEFAULT_NAMESPACE_ID.equals(auth.getNamespaceId())));
+        verify(eventPublisher).publishEvent(any());
+    }
+
+    @Test
+    public void testRejectedNamespaceUpdateDoesNotPublish() {
+        AppAuthDTO dto = buildAppAuthDTO("auth-id");
+        dto.setNamespaceId("other-namespace");
+        given(appAuthMapper.updateSelective(any())).willReturn(0);
+        assertEquals(0, appAuthService.createOrUpdate(dto));
+        verifyNoInteractions(eventPublisher);
+    }
+
+    @Test
+    public void testApplyUpdatePreservesOpenWhenOmitted() {
+        final AuthApplyDTO authApplyDTO = buildAuthApplyDTO();
+        authApplyDTO.setOpen(null);
+        authApplyDTO.setPathList(null);
+        appAuthDO.setOpen(true);
+        given(appAuthMapper.findByAppKey(appAuthDO.getAppKey())).willReturn(appAuthDO);
+        given(authParamMapper.findByAuthIdAndAppName(appAuthDO.getId(), authApplyDTO.getAppName()))
+                .willReturn(AuthParamDO.create(appAuthDO.getId(), authApplyDTO.getAppName(), authApplyDTO.getAppParam()));
+        given(authPathMapper.findByAuthId(appAuthDO.getId())).willReturn(Collections.emptyList());
+        given(authParamMapper.findByAuthId(appAuthDO.getId())).willReturn(Collections.emptyList());
+
+        ShenyuAdminResult result = appAuthService.applyUpdate(authApplyDTO);
+
+        assertEquals(ShenyuResultMessage.UPDATE_SUCCESS, result.getMessage());
+        verify(appAuthMapper).updateSelective(argThat(updated -> Boolean.TRUE.equals(updated.getOpen())));
+        ArgumentCaptor<DataChangedEvent> eventCaptor = ArgumentCaptor.forClass(DataChangedEvent.class);
+        verify(eventPublisher).publishEvent(eventCaptor.capture());
+        AppAuthData publishedData = (AppAuthData) eventCaptor.getValue().getSource().get(0);
+        assertEquals(Boolean.TRUE, publishedData.getOpen());
+    }
+
+    @Test
     public void testUpdateDetail() {
         AppAuthDTO appAuthDTO = buildAppAuthDTO(UUIDUtils.getInstance().generateShortUuid());
         List<AuthParamDTO> authParamDTOList = Collections.singletonList(buildAuthParamDTO());
         appAuthDTO.setAuthParamList(authParamDTOList);
+        AuthPathDTO firstPath = buildAuthPathDTO();
+        AuthPathDTO secondPath = buildAuthPathDTO();
+        secondPath.setAppName("secondAppName");
+        secondPath.setPath("/second");
+        appAuthDTO.setAuthPathList(List.of(firstPath, secondPath));
         ShenyuAdminResult successResult = this.appAuthService.updateDetail(appAuthDTO);
         assertEquals(CommonErrorCode.SUCCESSFUL, successResult.getCode().intValue());
+        verify(authPathMapper).batchSave(argThat(paths -> paths.size() == 2
+                && "testAppName".equals(paths.get(0).getAppName())
+                && "secondAppName".equals(paths.get(1).getAppName())));
+        verify(appAuthMapper).updateSelective(any(AppAuthDO.class));
+        verify(appAuthMapper, never()).update(any(AppAuthDO.class));
     }
 
     @Test
@@ -131,6 +205,109 @@ public final class AppAuthServiceTest {
         assertEquals(CommonErrorCode.SUCCESSFUL, successResult.getCode().intValue());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"path", "detail"})
+    public void testReplacementPreservesStoredStatesAndPublishesReplacement(final String endpoint) {
+        List<AuthPathDO> saved = replacePaths(endpoint, List.of(
+                storedPath("/disabled", "orders", false),
+                storedPath("/active", "orders", true),
+                storedPath("/removed", "orders", false)), List.of(
+                requestedPath("/disabled", "orders", true),
+                requestedPath("/active", "orders", false),
+                requestedPath("/new", "orders", false)));
+
+        assertEquals(List.of("/disabled", "/active", "/new"), saved.stream().map(AuthPathDO::getPath).collect(Collectors.toList()));
+        assertEquals(List.of(false, true, true), saved.stream().map(AuthPathDO::getEnabled).collect(Collectors.toList()));
+        ArgumentCaptor<DataChangedEvent> eventCaptor = ArgumentCaptor.forClass(DataChangedEvent.class);
+        verify(eventPublisher).publishEvent(eventCaptor.capture());
+        AppAuthData published = (AppAuthData) eventCaptor.getValue().getSource().get(0);
+        assertEquals(List.of(false, true, true), published.getPathDataList().stream().map(path -> path.getEnabled()).collect(Collectors.toList()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"orders", "renamed-app"})
+    public void testUpdateDetailPathDoesNotEnableDisabledPathWhenAppNameChanges(final String appName) {
+        List<AuthPathDO> saved = replacePaths("path", Collections.singletonList(storedPath("/disabled", "orders", false)),
+                Collections.singletonList(requestedPath("/disabled", appName, null)));
+
+        assertEquals(Boolean.FALSE, saved.get(0).getEnabled());
+        assertEquals(appName, saved.get(0).getAppName());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"path", "detail"})
+    public void testReplacementPreservesDifferentStatesForSharedPath(final String endpoint) {
+        List<AuthPathDO> saved = replacePaths(endpoint, List.of(storedPath("/shared", "first-app", true), storedPath("/shared", "second-app", false)),
+                List.of(requestedPath("/shared", "first-app", false), requestedPath("/shared", "second-app", true)));
+
+        assertEquals(List.of(true, false), saved.stream().map(AuthPathDO::getEnabled).collect(Collectors.toList()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"path", "detail"})
+    public void testReplacementKeepsDuplicateResourceEffectiveState(final String endpoint) {
+        List<AuthPathDO> saved = replacePaths(endpoint, List.of(storedPath("/shared", "orders", false), storedPath("/shared", "orders", true)),
+                List.of(requestedPath("/shared", "orders", false), requestedPath("/shared", "orders", null)));
+
+        assertEquals(List.of(true, true), saved.stream().map(AuthPathDO::getEnabled).collect(Collectors.toList()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"path", "detail"})
+    public void testReplacementKeepsNewGrantsEnabledWithoutClientFlag(final String endpoint) {
+        List<AuthPathDO> saved = replacePaths(endpoint, Collections.emptyList(),
+                List.of(requestedPath("/new", "orders", null), requestedPath("/new-disabled-metadata", "orders", false)));
+
+        assertEquals(List.of(true, true), saved.stream().map(AuthPathDO::getEnabled).collect(Collectors.toList()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"path", "detail"})
+    public void testReplacementDoesNotEnableMixedStatePathWhenApplicationIsRenamed(final String endpoint) {
+        List<AuthPathDO> saved = replacePaths(endpoint,
+                List.of(storedPath("/shared", "orders", false), storedPath("/shared", "billing", true)),
+                List.of(requestedPath("/shared", "payments", true), requestedPath("/shared", "billing", false)));
+
+        assertEquals(List.of(false, true), saved.stream().map(AuthPathDO::getEnabled).collect(Collectors.toList()));
+        assertEquals(List.of("payments", "billing"), saved.stream().map(AuthPathDO::getAppName).collect(Collectors.toList()));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"path, false", "path,", "detail, false", "detail,"})
+    public void testReplacementKeepsExactResourceWhenSharedApplicationIsRemoved(final String endpoint, final Boolean requestedEnabled) {
+        List<AuthPathDO> saved = replacePaths(endpoint,
+                List.of(storedPath("/shared", "orders", false), storedPath("/shared", "billing", true)),
+                List.of(requestedPath("/shared", "billing", requestedEnabled)));
+
+        assertEquals(1, saved.size());
+        assertEquals("/shared", saved.get(0).getPath());
+        assertEquals("billing", saved.get(0).getAppName());
+        assertEquals(Boolean.TRUE, saved.get(0).getEnabled());
+    }
+
+    @Test
+    public void testApplyUpdateRetainsScopedStatesAndLeavesOtherApplicationsUntouched() {
+        final List<AuthPathDO> existing = List.of(storedPath("/disabled", "orders", false), storedPath("/active", "orders", true),
+                storedPath("/duplicate", "orders", false), storedPath("/duplicate", "orders", true), storedPath("/removed", "orders", false));
+        final AuthPathDO otherApplicationPath = storedPath("/new", "billing", false);
+        AuthApplyDTO update = buildAuthApplyDTO();
+        update.setAppName("orders");
+        update.setPathList(List.of("/disabled", "/active", "/duplicate", "/new"));
+        given(appAuthMapper.findByAppKey(update.getAppKey())).willReturn(appAuthDO);
+        given(authPathMapper.findByAuthIdAndAppName(appAuthDO.getId(), "orders")).willReturn(existing);
+        given(authPathMapper.findByAuthId(appAuthDO.getId())).willReturn(List.of(otherApplicationPath));
+
+        assertEquals(CommonErrorCode.SUCCESSFUL, appAuthService.applyUpdate(update).getCode().intValue());
+
+        ArgumentCaptor<List<AuthPathDO>> saved = ArgumentCaptor.forClass(List.class);
+        verify(authPathMapper).batchSave(saved.capture());
+        assertEquals(List.of("/disabled", "/active", "/duplicate", "/new"), saved.getValue().stream().map(AuthPathDO::getPath).collect(Collectors.toList()));
+        assertEquals(List.of(false, true, true, true), saved.getValue().stream().map(AuthPathDO::getEnabled).collect(Collectors.toList()));
+        verify(authPathMapper).deleteByAuthIdAndAppName(appAuthDO.getId(), "orders");
+        verify(authPathMapper, never()).deleteByAuthId(any());
+        assertEquals(Boolean.FALSE, otherApplicationPath.getEnabled());
+    }
+
     @Test
     public void testCreateOrUpdate() {
         AppAuthDTO insertAppAuthDTO = buildAppAuthDTO();
@@ -142,10 +319,103 @@ public final class AppAuthServiceTest {
         assertThat(this.appAuthService.createOrUpdate(updateAppAuthDTO), greaterThan(0));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"ns-A", SYS_DEFAULT_NAMESPACE_ID})
+    public void testDeletePreservesNamespace(final String namespaceId) {
+        appAuthDO.setNamespaceId(namespaceId);
+        List<String> ids = Collections.singletonList(appAuthDO.getId());
+        given(appAuthMapper.selectByIds(ids)).willReturn(Collections.singletonList(appAuthDO));
+        given(appAuthMapper.deleteByIds(ids)).willReturn(1);
+
+        assertEquals(1, appAuthService.delete(ids));
+
+        verify(authParamMapper).deleteByAuthIds(ids);
+        verify(authPathMapper).deleteByAuthIds(ids);
+        ArgumentCaptor<DataChangedEvent> eventCaptor = ArgumentCaptor.forClass(DataChangedEvent.class);
+        verify(eventPublisher).publishEvent(eventCaptor.capture());
+        assertDeleteEvent(eventCaptor.getValue(), namespaceId, appAuthDO.getAppKey());
+    }
+
     @Test
-    public void testDelete() {
-        int count = appAuthService.delete(Collections.singletonList(appAuthDO.getId()));
-        assertThat(count, greaterThanOrEqualTo(0));
+    public void testDeletePublishesOneEventPerNamespace() {
+        AppAuthDO first = buildAppAuthDO("auth-A1", "ns-A");
+        AppAuthDO second = buildAppAuthDO("auth-B", "ns-B");
+        AppAuthDO third = buildAppAuthDO("auth-A2", "ns-A");
+        AppAuthDO defaultAuth = buildAppAuthDO("auth-default", SYS_DEFAULT_NAMESPACE_ID);
+        List<AppAuthDO> authList = List.of(first, second, third, defaultAuth);
+        List<String> ids = authList.stream().map(AppAuthDO::getId).collect(Collectors.toList());
+        given(appAuthMapper.selectByIds(ids)).willReturn(authList);
+        given(appAuthMapper.deleteByIds(ids)).willReturn(authList.size());
+
+        assertEquals(authList.size(), appAuthService.delete(ids));
+
+        verify(authParamMapper).deleteByAuthIds(ids);
+        verify(authPathMapper).deleteByAuthIds(ids);
+        ArgumentCaptor<DataChangedEvent> eventCaptor = ArgumentCaptor.forClass(DataChangedEvent.class);
+        verify(eventPublisher, times(3)).publishEvent(eventCaptor.capture());
+        Map<String, DataChangedEvent> events = eventCaptor.getAllValues().stream()
+                .collect(Collectors.toMap(DataChangedEvent::getNamespaceId, event -> event));
+        assertEquals(Set.of("ns-A", "ns-B", SYS_DEFAULT_NAMESPACE_ID), events.keySet());
+        assertDeleteEvent(events.get("ns-A"), "ns-A", first.getAppKey(), third.getAppKey());
+        assertDeleteEvent(events.get("ns-B"), "ns-B", second.getAppKey());
+        assertDeleteEvent(events.get(SYS_DEFAULT_NAMESPACE_ID), SYS_DEFAULT_NAMESPACE_ID, defaultAuth.getAppKey());
+    }
+
+    @Test
+    public void testDeleteFallsBackToDefaultNamespaceWhenMissing() {
+        AppAuthDO legacyAuth = buildAppAuthDO("auth-legacy", null);
+        AppAuthDO defaultAuth = buildAppAuthDO("auth-default", SYS_DEFAULT_NAMESPACE_ID);
+        List<AppAuthDO> authList = List.of(legacyAuth, defaultAuth);
+        List<String> ids = authList.stream().map(AppAuthDO::getId).collect(Collectors.toList());
+        given(appAuthMapper.selectByIds(ids)).willReturn(authList);
+        given(appAuthMapper.deleteByIds(ids)).willReturn(authList.size());
+
+        assertEquals(authList.size(), appAuthService.delete(ids));
+
+        ArgumentCaptor<DataChangedEvent> eventCaptor = ArgumentCaptor.forClass(DataChangedEvent.class);
+        verify(eventPublisher).publishEvent(eventCaptor.capture());
+        assertDeleteEvent(eventCaptor.getValue(), SYS_DEFAULT_NAMESPACE_ID, legacyAuth.getAppKey(), defaultAuth.getAppKey());
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    public void testDeleteWithoutIdsDoesNotPublish(final List<String> ids) {
+        assertEquals(0, appAuthService.delete(ids));
+
+        verifyNoInteractions(appAuthMapper, authParamMapper, authPathMapper, eventPublisher);
+    }
+
+    @Test
+    public void testDeleteMissingRecordsDoesNotPublish() {
+        List<String> ids = Collections.singletonList(appAuthDO.getId());
+        given(appAuthMapper.selectByIds(ids)).willReturn(Collections.emptyList());
+
+        assertEquals(0, appAuthService.delete(ids));
+
+        verify(appAuthMapper, never()).deleteByIds(any());
+        verifyNoInteractions(authParamMapper, authPathMapper, eventPublisher);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1})
+    public void testDeleteWithoutAffectedRowsDoesNotPublish(final int affectCount) {
+        List<String> ids = Collections.singletonList(appAuthDO.getId());
+        given(appAuthMapper.selectByIds(ids)).willReturn(Collections.singletonList(appAuthDO));
+        given(appAuthMapper.deleteByIds(ids)).willReturn(affectCount);
+
+        assertEquals(affectCount, appAuthService.delete(ids));
+
+        verifyNoInteractions(authParamMapper, authPathMapper, eventPublisher);
+    }
+
+    private void assertDeleteEvent(final DataChangedEvent event, final String namespaceId, final String... appKeys) {
+        assertEquals(ConfigGroupEnum.APP_AUTH, event.getGroupKey());
+        assertEquals(DataEventTypeEnum.DELETE, ReflectionTestUtils.invokeMethod(event, "getEventType"));
+        assertEquals(namespaceId, event.getNamespaceId());
+        assertEquals(appKeys.length, event.getSource().size());
+        List<AppAuthData> authData = event.getSource().stream().map(AppAuthData.class::cast).collect(Collectors.toList());
+        authData.forEach(data -> assertEquals(namespaceId, data.getNamespaceId()));
+        assertEquals(Set.of(appKeys), authData.stream().map(AppAuthData::getAppKey).collect(Collectors.toSet()));
     }
 
     @Test
@@ -207,13 +477,30 @@ public final class AppAuthServiceTest {
     }
 
     @Test
-    public void testListByPage() {
-        given(this.appAuthMapper.countByQuery(any())).willReturn(1);
+    public void testListByPage() throws Exception {
         given(this.appAuthMapper.selectByQuery(any())).willReturn(Collections.singletonList(appAuthDO));
         AppAuthQuery appAuthQuery = new AppAuthQuery();
         appAuthQuery.setPageParameter(new PageParameter());
-        CommonPager<AppAuthVO> appAuthVOCommonPager = this.appAuthService.listByPage(appAuthQuery);
-        assertEquals(1, appAuthVOCommonPager.getDataList().size());
+        CommonPager<AppAuthListVO> appAuthListVOCommonPager = this.appAuthService.listByPage(appAuthQuery);
+        assertEquals(1, appAuthListVOCommonPager.getDataList().size());
+        AppAuthListVO appAuthListVO = appAuthListVOCommonPager.getDataList().get(0);
+        assertEquals(AppAuthListVO.class, appAuthListVO.getClass());
+        assertEquals(appAuthDO.getAppKey(), appAuthListVO.getAppKey());
+        assertEquals(appAuthDO.getNamespaceId(), appAuthListVO.getNamespaceId());
+        String json = new ObjectMapper().writeValueAsString(appAuthListVOCommonPager);
+        Assertions.assertFalse(json.contains("appSecret"));
+        Assertions.assertFalse(json.contains(appAuthDO.getAppSecret()));
+    }
+
+    @Test
+    public void testSearchByCondition() throws Exception {
+        given(this.appAuthMapper.selectByCondition(any())).willReturn(Collections.singletonList(appAuthDO));
+        List<AppAuthListVO> appAuthListVOList = this.appAuthService.searchByCondition(new AppAuthQuery());
+        assertEquals(1, appAuthListVOList.size());
+        assertEquals(AppAuthListVO.class, appAuthListVOList.get(0).getClass());
+        String json = new ObjectMapper().writeValueAsString(appAuthListVOList);
+        Assertions.assertFalse(json.contains("appSecret"));
+        Assertions.assertFalse(json.contains(appAuthDO.getAppSecret()));
     }
 
     @Test
@@ -272,6 +559,21 @@ public final class AppAuthServiceTest {
         verify(eventPublisher, times(1)).publishEvent(any());
     }
 
+    @Test
+    public void testSyncEmptyDataByNamespaceId() {
+        String namespaceId = "namespace-id";
+        when(appAuthMapper.selectAllByNamespaceId(namespaceId)).thenReturn(Collections.emptyList());
+
+        appAuthService.syncDataByNamespaceId(namespaceId);
+
+        ArgumentCaptor<DataChangedEvent> eventCaptor = ArgumentCaptor.forClass(DataChangedEvent.class);
+        verify(eventPublisher).publishEvent(eventCaptor.capture());
+        DataChangedEvent event = eventCaptor.getValue();
+        assertEquals(ConfigGroupEnum.APP_AUTH, event.getGroupKey());
+        assertEquals(namespaceId, event.getNamespaceId());
+        assertEquals(Collections.emptyList(), event.getSource());
+    }
+
     private void testApplyCreateParameterError() {
         testApplyCreateAppNameBlank();
         testApplyCreateMissingPathsWhenOpen();
@@ -328,7 +630,8 @@ public final class AppAuthServiceTest {
     }
 
     private void testApplyUpdateSuccess() {
-        AuthApplyDTO authApplyDTO = buildAuthApplyDTO();
+        final AuthApplyDTO authApplyDTO = buildAuthApplyDTO();
+        appAuthDO.setOpen(false);
         AuthPathDO authPathDO = new AuthPathDO();
         String authPathDoId = UUIDUtils.getInstance().generateShortUuid();
         String authPathDOAuthId = UUIDUtils.getInstance().generateShortUuid();
@@ -343,8 +646,18 @@ public final class AppAuthServiceTest {
         given(this.appAuthMapper.findByAppKey(appAuthDO.getAppKey())).willReturn(appAuthDO);
         given(authPathMapper.findByAuthId(eq(appAuthDO.getId()))).willReturn(Collections.singletonList(authPathDO));
         given(authParamMapper.findByAuthId(eq(appAuthDO.getId()))).willReturn(authParamDOList);
-        ShenyuAdminResult successResult = this.appAuthService.applyUpdate(buildAuthApplyDTO());
+        ShenyuAdminResult successResult = this.appAuthService.applyUpdate(authApplyDTO);
         assertEquals(ShenyuResultMessage.UPDATE_SUCCESS, successResult.getMessage());
+        verify(appAuthMapper).updateSelective(argThat(updated -> authApplyDTO.getUserId().equals(updated.getUserId())
+                && authApplyDTO.getPhone().equals(updated.getPhone())
+                && authApplyDTO.getExtInfo().equals(updated.getExtInfo())
+                && Boolean.TRUE.equals(updated.getOpen())));
+        verify(authPathMapper).batchSave(argThat(paths -> paths.size() == 1
+                && authApplyDTO.getPathList().get(0).equals(paths.get(0).getPath())));
+        ArgumentCaptor<DataChangedEvent> eventCaptor = ArgumentCaptor.forClass(DataChangedEvent.class);
+        verify(eventPublisher).publishEvent(eventCaptor.capture());
+        AppAuthData publishedData = (AppAuthData) eventCaptor.getValue().getSource().get(0);
+        assertEquals(Boolean.TRUE, publishedData.getOpen());
     }
 
     private AuthApplyDTO buildAuthApplyDTO() {
@@ -385,11 +698,64 @@ public final class AppAuthServiceTest {
         return appAuthDO;
     }
 
+    private AppAuthDO buildAppAuthDO(final String id, final String namespaceId) {
+        AppAuthDO auth = buildAppAuthDO();
+        auth.setId(id);
+        auth.setAppKey(id + "-key");
+        auth.setNamespaceId(namespaceId);
+        return auth;
+    }
+
     private AuthParamDTO buildAuthParamDTO() {
         AuthParamDTO authParamDTO = new AuthParamDTO();
         authParamDTO.setAppName("testAppName");
         authParamDTO.setAppParam("{\"type\":\"test\"}");
         return authParamDTO;
+    }
+
+    private AuthPathDO storedPath(final String path, final String appName, final boolean enabled) {
+        AuthPathDO stored = AuthPathDO.create(path, appAuthDO.getId(), appName);
+        stored.setEnabled(enabled);
+        return stored;
+    }
+
+    private AuthPathDTO requestedPath(final String path, final String appName, final Boolean enabled) {
+        AuthPathDTO requested = new AuthPathDTO();
+        requested.setPath(path);
+        requested.setAppName(appName);
+        requested.setEnabled(enabled);
+        return requested;
+    }
+
+    private List<AuthPathDO> replacePaths(final String endpoint, final List<AuthPathDO> existing, final List<AuthPathDTO> requested) {
+        final List<AuthPathDO> stored = new ArrayList<>(existing);
+        AuthPathWarpDTO update = new AuthPathWarpDTO();
+        update.setId(appAuthDO.getId());
+        update.setAuthPathDTOList(requested);
+        if ("path".equals(endpoint)) {
+            given(appAuthMapper.selectById(appAuthDO.getId())).willReturn(appAuthDO);
+        }
+        given(authPathMapper.findByAuthId(appAuthDO.getId())).willAnswer(invocation -> new ArrayList<>(stored));
+        doAnswer(invocation -> {
+            stored.clear();
+            return 1;
+        }).when(authPathMapper).deleteByAuthId(appAuthDO.getId());
+        doAnswer(invocation -> {
+            List<AuthPathDO> replacement = invocation.getArgument(0);
+            stored.addAll(replacement);
+            return replacement.size();
+        }).when(authPathMapper).batchSave(anyList());
+
+        ShenyuAdminResult result;
+        if ("path".equals(endpoint)) {
+            result = appAuthService.updateDetailPath(update);
+        } else {
+            AppAuthDTO detail = buildAppAuthDTO(appAuthDO.getId());
+            detail.setAuthPathList(requested);
+            result = appAuthService.updateDetail(detail);
+        }
+        assertEquals(CommonErrorCode.SUCCESSFUL, result.getCode().intValue());
+        return stored;
     }
 
     private AuthPathDTO buildAuthPathDTO() {

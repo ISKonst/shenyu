@@ -65,7 +65,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
                 "shenyu.sync.http.delayTime=3",
                 "shenyu.sync.http.username=admin",
                 "shenyu.sync.http.password=123456",
-                "shenyu.sync.http.connectionTimeout=5",
+                "shenyu.sync.http.connectionTimeout=5000",
                 "spring.main.web-application-type=none"
         })
 @EnableAutoConfiguration
@@ -82,7 +82,7 @@ public final class HttpClientPluginConfigurationTest {
     public static void setUpWireMock() throws Exception {
         WireMockServer wireMockServer = new WireMockServer(options().port(18848));
 
-        wireMockServer.stubFor(get(urlPathEqualTo("/platform/login"))
+        wireMockServer.stubFor(post(urlPathEqualTo("/platform/login"))
                 .willReturn(aResponse()
                         .withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString())
                         .withBody(mockLoginResponseJson())
@@ -114,7 +114,7 @@ public final class HttpClientPluginConfigurationTest {
     public void testHttpConfig() {
         assertThat(httpConfig.getUrl(), is("http://localhost:18848"));
         assertThat(httpConfig.getDelayTime(), is(3));
-        assertThat(httpConfig.getConnectionTimeout(), is(5));
+        assertThat(httpConfig.getConnectionTimeout(), is(5000));
     }
 
     // mock configs listen api response

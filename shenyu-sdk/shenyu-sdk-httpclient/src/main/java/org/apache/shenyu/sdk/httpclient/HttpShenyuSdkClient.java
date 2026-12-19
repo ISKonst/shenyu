@@ -25,12 +25,12 @@ import org.apache.http.client.methods.RequestBuilder;
 import org.apache.http.concurrent.FutureCallback;
 import org.apache.http.config.Registry;
 import org.apache.http.config.RegistryBuilder;
+import org.apache.http.entity.ContentType;
 import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.nio.client.CloseableHttpAsyncClient;
 import org.apache.http.impl.nio.client.HttpAsyncClients;
 import org.apache.http.impl.nio.conn.PoolingNHttpClientConnectionManager;
 import org.apache.http.impl.nio.reactor.DefaultConnectingIOReactor;
-import org.apache.http.nio.client.HttpAsyncClient;
 import org.apache.http.nio.conn.NoopIOSessionStrategy;
 import org.apache.http.nio.conn.SchemeIOSessionStrategy;
 import org.apache.http.nio.conn.ssl.SSLIOSessionStrategy;
@@ -45,20 +45,24 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.stream.Collectors;
 
 /**
  * shenyu httpclient.
  */
-@Join
+@Join(isSingleton = false)
 public class HttpShenyuSdkClient extends AbstractShenyuSdkClient {
 
     private static final Logger LOG = LoggerFactory.getLogger(HttpShenyuSdkClient.class);
@@ -67,7 +71,7 @@ public class HttpShenyuSdkClient extends AbstractShenyuSdkClient {
 
     private RequestConfig requestConfig;
 
-    private HttpAsyncClient httpAsyncClient;
+    private CloseableHttpAsyncClient httpAsyncClient;
 
     @Override
     protected void initClient(final Properties props) {
@@ -76,7 +80,7 @@ public class HttpShenyuSdkClient extends AbstractShenyuSdkClient {
             final String maxPerRoute = props.getProperty("http.maxPerRoute", "200");
             final String serverRequestTimeOut = props.getProperty("http.serverRequestTimeOut", "2000");
             final String serverResponseTimeOut = props.getProperty("http.serverResponseTimeOut", "2000");
-            final String connectionRequestTimeOut = props.getProperty("http.connectionRequestTimeOut ", "2000");
+            final String connectionRequestTimeOut = props.getProperty("http.connectionRequestTimeOut", "2000");
             Registry<SchemeIOSessionStrategy> sessionStrategyRegistry = RegistryBuilder.<SchemeIOSessionStrategy>create()
                     .register("https", SSLIOSessionStrategy.getDefaultStrategy())
                     .register("http", NoopIOSessionStrategy.INSTANCE)
@@ -96,12 +100,25 @@ public class HttpShenyuSdkClient extends AbstractShenyuSdkClient {
         }
     }
 
-    private HttpAsyncClient getHttpClient() {
+    private CloseableHttpAsyncClient getHttpClient() {
         CloseableHttpAsyncClient client = HttpAsyncClients.custom().setDefaultRequestConfig(requestConfig)
                 .setConnectionManager(connectionManager)
                 .build();
         client.start();
         return client;
+    }
+
+    @Override
+    public void close() throws IOException {
+        try {
+            if (Objects.nonNull(httpAsyncClient)) {
+                httpAsyncClient.close();
+            }
+        } finally {
+            if (Objects.nonNull(connectionManager)) {
+                connectionManager.shutdown();
+            }
+        }
     }
 
     @Override
@@ -136,15 +153,14 @@ public class HttpShenyuSdkClient extends AbstractShenyuSdkClient {
                 requestBuilder = RequestBuilder.patch(url);
                 break;
         }
-        if (StringUtils.isNotBlank(body)) {
-            requestBuilder.setEntity(createStringEntity(body));
-        }
-
         Map<String, Collection<String>> headers = request.getHeaders();
         for (String name : headers.keySet()) {
             for (String value : headers.get(name)) {
                 requestBuilder.addHeader(name, value);
             }
+        }
+        if (StringUtils.isNotBlank(body)) {
+            requestBuilder.setEntity(createStringEntity(body, requestBuilder.getFirstHeader("Content-Type")));
         }
         Future<HttpResponse> execute = httpAsyncClient.execute(requestBuilder.build(), new FutureCallback<>() {
             @Override
@@ -162,20 +178,42 @@ public class HttpShenyuSdkClient extends AbstractShenyuSdkClient {
                 LOG.debug("HttpResponse cancelled.");
             }
         });
+        HttpResponse response = waitForResponse(execute);
+        return new ShenyuResponse(response.getStatusLine().getStatusCode(), response.getStatusLine().getReasonPhrase(),
+                Arrays.stream(response.getAllHeaders()).collect(Collectors.groupingBy(Header::getName, HashMap::new,
+                        Collectors.mapping(Header::getValue, Collectors.toCollection(LinkedList::new)))),
+                Objects.isNull(response.getEntity()) ? null : EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8), request);
+    }
+
+    private HttpResponse waitForResponse(final Future<HttpResponse> responseFuture) throws IOException {
         try {
-            HttpResponse response = execute.get();
-            return new ShenyuResponse(response.getStatusLine().getStatusCode(), response.getStatusLine().getReasonPhrase(),
-                    Arrays.stream(response.getAllHeaders()).collect(Collectors.groupingBy(Header::getName, HashMap::new,
-                            Collectors.mapping(Header::getValue, Collectors.toCollection(LinkedList::new)))),
-                    EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8), request);
-        } catch (Exception e) {
-            throw new ShenyuException(e);
+            return responseFuture.get();
+        } catch (InterruptedException e) {
+            responseFuture.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting for the HTTP response", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof IOException) {
+                throw (IOException) cause;
+            }
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw new IOException("HTTP request failed", cause);
+        } catch (CancellationException e) {
+            throw new IOException("HTTP request was cancelled", e);
         }
     }
 
-    private StringEntity createStringEntity(final String body) {
-        StringEntity stringEntity = new StringEntity(body, StandardCharsets.UTF_8);
-        stringEntity.setContentType("application/json;charset=UTF-8");
+    private StringEntity createStringEntity(final String body, final Header contentTypeHeader) {
+        String contentType = Objects.isNull(contentTypeHeader) ? "application/json;charset=UTF-8" : contentTypeHeader.getValue();
+        Charset charset = Objects.requireNonNullElse(ContentType.parse(contentType).getCharset(), StandardCharsets.UTF_8);
+        StringEntity stringEntity = new StringEntity(body, charset);
+        stringEntity.setContentType(contentType);
         return stringEntity;
     }
 }

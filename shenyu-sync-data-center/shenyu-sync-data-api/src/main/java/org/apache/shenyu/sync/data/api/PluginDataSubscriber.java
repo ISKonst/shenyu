@@ -86,6 +86,17 @@ public interface PluginDataSubscriber {
      */
     default void refreshSelectorDataSelf(List<SelectorData> selectorDataList) {
     }
+
+    /**
+     * Authoritatively replace the selector rows of the namespaces and plugins present
+     * in the payload. The default keeps the legacy whole-cache clear for custom subscribers.
+     *
+     * @param selectorDataList the received data
+     */
+    default void refreshSelectorDataScoped(List<SelectorData> selectorDataList) {
+        refreshSelectorDataAll();
+        onSelectorRefresh(selectorDataList);
+    }
     
     /**
      * On rule subscribe.
@@ -116,4 +127,115 @@ public interface PluginDataSubscriber {
      */
     default void refreshRuleDataSelf(List<RuleData> ruleDataList) {
     }
+
+    /**
+     * Authoritatively replace the rule rows of the namespaces and plugins present
+     * in the payload. The default keeps the legacy whole-cache clear for custom subscribers.
+     *
+     * @param ruleDataList the received data
+     */
+    default void refreshRuleDataScoped(List<RuleData> ruleDataList) {
+        refreshRuleDataAll();
+        onRuleRefresh(ruleDataList);
+    }
+
+    /**
+     * Refresh a batch, retaining the legacy behavior for custom subscribers.
+     *
+     * @param dataList the received data
+     */
+    default void onPluginRefresh(List<PluginData> dataList) {
+        refreshPluginDataSelf(dataList);
+        dataList.forEach(this::onSubscribe);
+    }
+
+    /**
+     * Refresh a batch, retaining the legacy behavior for custom subscribers.
+     *
+     * @param dataList the received data
+     */
+    default void onSelectorRefresh(List<SelectorData> dataList) {
+        refreshSelectorDataSelf(dataList);
+        dataList.forEach(this::onSelectorSubscribe);
+    }
+
+    /**
+     * Refresh a batch, retaining the legacy behavior for custom subscribers.
+     *
+     * @param dataList the received data
+     */
+    default void onRuleRefresh(List<RuleData> dataList) {
+        refreshRuleDataSelf(dataList);
+        dataList.forEach(this::onRuleSubscribe);
+    }
+
+    /**
+     * Remove cached plugin rows belonging to one namespace before applying a snapshot.
+     * The default keeps the legacy whole-cache clear for custom subscribers; override
+     * for namespace-scoped cleanup before enabling reconciliation.
+     *
+     * @param namespaceId namespace to replace
+     */
+    default void refreshPluginDataNamespace(final String namespaceId) {
+        refreshPluginDataAll();
+    }
+
+    /**
+     * Remove cached selector rows belonging to one namespace before applying a snapshot.
+     * The default keeps the legacy whole-cache clear for custom subscribers; override
+     * for namespace-scoped cleanup before enabling reconciliation.
+     *
+     * @param namespaceId namespace to replace
+     */
+    default void refreshSelectorDataNamespace(final String namespaceId) {
+        refreshSelectorDataAll();
+    }
+
+    /**
+     * Remove cached rule rows belonging to one namespace before applying a snapshot.
+     * The default keeps the legacy whole-cache clear for custom subscribers; override
+     * for namespace-scoped cleanup before enabling reconciliation.
+     *
+     * @param namespaceId namespace to replace
+     */
+    default void refreshRuleDataNamespace(final String namespaceId) {
+        refreshRuleDataAll();
+    }
+
+    /**
+     * Apply an authoritative plugin snapshot while retaining cached rows present in the snapshot.
+     * The default equals the legacy whole-group refresh for custom subscribers.
+     *
+     * @param namespaceId namespace to reconcile
+     * @param dataList complete plugin snapshot for the namespace
+     */
+    default void applyPluginDataSnapshot(final String namespaceId, final List<PluginData> dataList) {
+        refreshPluginDataNamespace(namespaceId);
+        onPluginRefresh(dataList);
+    }
+
+    /**
+     * Apply an authoritative selector snapshot while retaining cached rows present in the snapshot.
+     * The default equals the legacy whole-group refresh for custom subscribers.
+     *
+     * @param namespaceId namespace to reconcile
+     * @param dataList complete selector snapshot for the namespace
+     */
+    default void applySelectorDataSnapshot(final String namespaceId, final List<SelectorData> dataList) {
+        refreshSelectorDataNamespace(namespaceId);
+        onSelectorRefresh(dataList);
+    }
+
+    /**
+     * Apply an authoritative rule snapshot while retaining cached rows present in the snapshot.
+     * The default equals the legacy whole-group refresh for custom subscribers.
+     *
+     * @param namespaceId namespace to reconcile
+     * @param dataList complete rule snapshot for the namespace
+     */
+    default void applyRuleDataSnapshot(final String namespaceId, final List<RuleData> dataList) {
+        refreshRuleDataNamespace(namespaceId);
+        onRuleRefresh(dataList);
+    }
+
 }

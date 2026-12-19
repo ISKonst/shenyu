@@ -25,9 +25,14 @@ import org.apache.shenyu.admin.discovery.DiscoveryLevel;
 import org.apache.shenyu.admin.discovery.DiscoveryMode;
 import org.apache.shenyu.admin.discovery.DiscoveryProcessor;
 import org.apache.shenyu.admin.discovery.DiscoveryProcessorHolder;
+import org.apache.shenyu.admin.exception.DiscoveryCredentialPlaceholderException;
+import org.apache.shenyu.admin.exception.UnsupportedDiscoveryBindingException;
+import org.apache.shenyu.admin.exception.ValidFailException;
 import org.apache.shenyu.admin.mapper.DiscoveryHandlerMapper;
 import org.apache.shenyu.admin.mapper.DiscoveryMapper;
 import org.apache.shenyu.admin.mapper.DiscoveryRelMapper;
+import org.apache.shenyu.admin.mapper.DiscoveryUpstreamMapper;
+import org.apache.shenyu.admin.mapper.PluginMapper;
 import org.apache.shenyu.admin.mapper.ProxySelectorMapper;
 import org.apache.shenyu.admin.mapper.SelectorMapper;
 import org.apache.shenyu.admin.model.dto.DiscoveryDTO;
@@ -36,16 +41,19 @@ import org.apache.shenyu.admin.model.dto.ProxySelectorDTO;
 import org.apache.shenyu.admin.model.entity.DiscoveryDO;
 import org.apache.shenyu.admin.model.entity.DiscoveryHandlerDO;
 import org.apache.shenyu.admin.model.entity.DiscoveryRelDO;
+import org.apache.shenyu.admin.model.entity.ProxySelectorDO;
 import org.apache.shenyu.admin.model.entity.SelectorDO;
+import org.apache.shenyu.admin.model.entity.PluginDO;
 import org.apache.shenyu.admin.model.enums.DiscoveryTypeEnum;
 import org.apache.shenyu.admin.model.result.ConfigImportResult;
 import org.apache.shenyu.admin.model.vo.DiscoveryHandlerVO;
 import org.apache.shenyu.admin.model.vo.DiscoveryRelVO;
 import org.apache.shenyu.admin.model.vo.DiscoveryVO;
 import org.apache.shenyu.admin.service.DiscoveryService;
-import org.apache.shenyu.admin.service.SelectorService;
 import org.apache.shenyu.admin.service.configs.ConfigsImportContext;
+import org.apache.shenyu.admin.service.fencing.RegistrationFencingGuard;
 import org.apache.shenyu.admin.transfer.DiscoveryTransfer;
+import org.apache.shenyu.admin.utils.DiscoveryPropsMasker;
 import org.apache.shenyu.admin.utils.ShenyuResultMessage;
 import org.apache.shenyu.common.exception.ShenyuException;
 import org.apache.shenyu.common.utils.GsonUtils;
@@ -55,8 +63,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Timestamp;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -78,26 +92,39 @@ public class DiscoveryServiceImpl implements DiscoveryService {
 
     private final DiscoveryRelMapper discoveryRelMapper;
 
-    private final SelectorService selectorService;
-
     private final SelectorMapper selectorMapper;
 
     private final DiscoveryProcessorHolder discoveryProcessorHolder;
+
+    private final RegistrationFencingGuard registrationFencingGuard;
+
+    private final TransactionTemplate discoveryActivation;
+
+    private final PluginMapper pluginMapper;
+
+    private final DiscoveryUpstreamMapper discoveryUpstreamMapper;
 
     public DiscoveryServiceImpl(final DiscoveryMapper discoveryMapper,
                                 final ProxySelectorMapper proxySelectorMapper,
                                 final DiscoveryRelMapper discoveryRelMapper,
                                 final DiscoveryHandlerMapper discoveryHandlerMapper,
-                                final SelectorService selectorService,
                                 final SelectorMapper selectorMapper,
-                                final DiscoveryProcessorHolder discoveryProcessorHolder) {
+                                final DiscoveryProcessorHolder discoveryProcessorHolder,
+                                final RegistrationFencingGuard registrationFencingGuard,
+                                final PlatformTransactionManager transactionManager,
+                                final PluginMapper pluginMapper,
+                                final DiscoveryUpstreamMapper discoveryUpstreamMapper) {
         this.discoveryMapper = discoveryMapper;
+        this.pluginMapper = pluginMapper;
+        this.discoveryUpstreamMapper = discoveryUpstreamMapper;
         this.discoveryProcessorHolder = discoveryProcessorHolder;
         this.proxySelectorMapper = proxySelectorMapper;
         this.discoveryRelMapper = discoveryRelMapper;
         this.discoveryHandlerMapper = discoveryHandlerMapper;
-        this.selectorService = selectorService;
         this.selectorMapper = selectorMapper;
+        this.registrationFencingGuard = registrationFencingGuard;
+        this.discoveryActivation = new TransactionTemplate(transactionManager);
+        this.discoveryActivation.setPropagationBehavior(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
     }
 
     @Override
@@ -108,26 +135,77 @@ public class DiscoveryServiceImpl implements DiscoveryService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public DiscoveryVO discovery(final String pluginName, final String level, final String namespaceId) {
-        return DiscoveryTransfer.INSTANCE.mapToVo(discoveryMapper.selectByPluginNameAndLevelAndNamespaceId(pluginName, level, namespaceId));
+        return discovery(pluginName, level, namespaceId, null, null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public DiscoveryVO discovery(final String pluginName, final String level, final String namespaceId, final String selectorId, final String discoveryType) {
+        validateDiscriminator(selectorId, "selectorId", level, DiscoveryLevel.SELECTOR);
+        validateDiscriminator(discoveryType, "discoveryType", level, DiscoveryLevel.PLUGIN);
+        List<DiscoveryDO> matches = discoveryMapper.selectByPluginNameAndLevelAndNamespaceId(pluginName, level, namespaceId, selectorId, discoveryType);
+        if (matches.size() > 1) {
+            throw new ValidFailException(ambiguousDiscoveryMessage(level, selectorId, discoveryType));
+        }
+        // mask at the read boundary: mapToVo also feeds the configs export, which must
+        // keep plaintext credentials for cross-environment migration
+        return matches.isEmpty() ? null : maskReadProps(DiscoveryTransfer.INSTANCE.mapToVo(matches.get(0)));
+    }
+
+    private static void validateDiscriminator(final String value, final String name, final String level, final DiscoveryLevel supportedLevel) {
+        if (Objects.isNull(value)) {
+            return;
+        }
+        if (StringUtils.isBlank(value)) {
+            throw new ValidFailException(name + " must be nonblank.");
+        }
+        if (!supportedLevel.getCode().equals(level)) {
+            throw new ValidFailException(name + " is only supported for level=" + supportedLevel.getCode() + ".");
+        }
+    }
+
+    private static String ambiguousDiscoveryMessage(final String level, final String selectorId, final String discoveryType) {
+        if (DiscoveryLevel.SELECTOR.getCode().equals(level) && Objects.isNull(selectorId)) {
+            return "Multiple discovery records match. Specify selectorId to look up one selector.";
+        }
+        if (DiscoveryLevel.PLUGIN.getCode().equals(level) && Objects.isNull(discoveryType)) {
+            return "Multiple discovery records match. Specify discoveryType to look up one plugin discovery type.";
+        }
+        return "Multiple discovery records match the requested scope. Resolve the duplicate definitions before retrying.";
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public DiscoveryVO createOrUpdate(final DiscoveryDTO discoveryDTO) {
-        return StringUtils.isBlank(discoveryDTO.getId()) ? this.create(discoveryDTO) : this.update(discoveryDTO);
+        if (discoveryDTO.hasDiscoveryBinding()) {
+            throw new UnsupportedDiscoveryBindingException();
+        }
+        if (StringUtils.isBlank(discoveryDTO.getId())) {
+            // a dashboard create has no stored credential to restore, so submitting the
+            // mask placeholder would persist it as the real credential; the internal
+            // import path (importData -> create) is deliberately not rejected here
+            if (DiscoveryPropsMasker.containsPlaceholder(discoveryDTO.getProps())) {
+                throw new DiscoveryCredentialPlaceholderException();
+            }
+            return this.create(discoveryDTO);
+        }
+        return this.update(discoveryDTO);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void registerDiscoveryConfig(final DiscoveryConfigRegisterDTO discoveryConfigRegisterDTO) {
+        // Shared discovery creation follows the plugin-to-selector lock order used for selector registration.
+        pluginMapper.selectByNameForUpdate(discoveryConfigRegisterDTO.getPluginName());
         SelectorDO selectorDO = findAndLockOnDB(discoveryConfigRegisterDTO.getSelectorName(), discoveryConfigRegisterDTO.getPluginName(), discoveryConfigRegisterDTO.getNamespaceId());
+        registrationFencingGuard.assertSelectorWriteAllowed(selectorDO.getId());
         bindingDiscovery(discoveryConfigRegisterDTO, selectorDO);
     }
 
     private SelectorDO findAndLockOnDB(final String selectorName, final String pluginName, final String namespaceId) {
         SelectorDO selectorDO = null;
         for (int i = 0; i < 3; i++) {
-            selectorDO = selectorService.findByNameAndPluginNameAndNamespaceIdForUpdate(selectorName, pluginName, namespaceId);
+            selectorDO = selectorMapper.findByNameAndPluginNameAndNamespaceIdForUpdate(selectorName, pluginName, namespaceId);
             if (Objects.nonNull(selectorDO)) {
                 return selectorDO;
             }
@@ -147,7 +225,16 @@ public class DiscoveryServiceImpl implements DiscoveryService {
         proxySelectorDTO.setId(selectorDO.getId());
         proxySelectorDTO.setPluginName(discoveryConfigRegisterDTO.getPluginName());
         proxySelectorDTO.setNamespaceId(selectorDO.getNamespaceId());
-        DiscoveryDO discoveryDO = discoveryMapper.selectByPluginNameAndLevelAndNamespaceIdAndType(discoveryConfigRegisterDTO.getPluginName(),
+        DiscoveryHandlerDO discoveryHandlerDO = discoveryHandlerMapper.selectBySelectorIdForUpdate(selectorDO.getId());
+        DiscoveryDO previous = Objects.isNull(discoveryHandlerDO) ? null : discoveryMapper.selectByIdForUpdate(discoveryHandlerDO.getDiscoveryId());
+        boolean replaceFallback = isDefaultLocalDiscovery(previous, discoveryConfigRegisterDTO.getPluginName());
+        if (Objects.nonNull(previous) && !replaceFallback
+                && !StringUtils.equalsIgnoreCase(previous.getDiscoveryType(), discoveryConfigRegisterDTO.getDiscoveryType())) {
+            LOG.warn("ignore client discovery configuration conflicting with selector {} discovery {}", selectorDO.getId(), previous.getId());
+            return;
+        }
+        DiscoveryDO discoveryDO = Objects.nonNull(previous) && !replaceFallback ? previous
+                : discoveryMapper.selectByPluginNameAndLevelAndNamespaceIdAndTypeForUpdate(discoveryConfigRegisterDTO.getPluginName(),
                 DiscoveryLevel.PLUGIN.getCode(), discoveryConfigRegisterDTO.getNamespaceId(), discoveryConfigRegisterDTO.getDiscoveryType());
         if (Objects.isNull(discoveryDO)) {
             Timestamp currentTime = new Timestamp(System.currentTimeMillis());
@@ -165,7 +252,6 @@ public class DiscoveryServiceImpl implements DiscoveryService {
                     .build();
             discoveryMapper.insertSelective(discoveryDO);
         }
-        DiscoveryHandlerDO discoveryHandlerDO = discoveryHandlerMapper.selectBySelectorId(selectorDO.getId());
         if (Objects.isNull(discoveryHandlerDO)) {
             discoveryHandlerDO = DiscoveryHandlerDO.builder()
                     .id(UUIDUtils.getInstance().generateShortUuid())
@@ -182,23 +268,63 @@ public class DiscoveryServiceImpl implements DiscoveryService {
             discoveryRelMapper.insertSelective(discoveryRefDO);
             discoveryHandlerMapper.insertSelective(discoveryHandlerDO);
         }
-        DiscoveryProcessor discoveryProcessor = discoveryProcessorHolder.chooseProcessor(discoveryConfigRegisterDTO.getDiscoveryType());
-        discoveryProcessor.createDiscovery(discoveryDO);
-        discoveryProcessor.createProxySelector(DiscoveryTransfer.INSTANCE.mapToDTO(discoveryHandlerDO), proxySelectorDTO);
+        if (replaceFallback && !Objects.equals(previous.getId(), discoveryDO.getId())) {
+            // Keep the relation/handler identity, replacing only the automatic LOCAL fallback.
+            discoveryHandlerDO.setDiscoveryId(discoveryDO.getId());
+            discoveryHandlerDO.setHandler(discoveryConfigRegisterDTO.getHandler());
+            discoveryHandlerDO.setListenerNode(discoveryConfigRegisterDTO.getListenerNode());
+            discoveryHandlerDO.setProps(GsonUtils.getInstance().toJson(Optional.ofNullable(discoveryConfigRegisterDTO.getProps()).orElse(new Properties())));
+            discoveryHandlerDO.setDateUpdated(new Timestamp(System.currentTimeMillis()));
+            discoveryHandlerMapper.updateSelective(discoveryHandlerDO);
+            discoveryUpstreamMapper.deleteByDiscoveryHandlerId(discoveryHandlerDO.getId());
+            if (CollectionUtils.isEmpty(discoveryHandlerMapper.selectByDiscoveryId(previous.getId()))
+                    && CollectionUtils.isEmpty(proxySelectorMapper.selectByDiscoveryId(previous.getId()))) {
+                discoveryMapper.delete(previous.getId(), selectorDO.getNamespaceId());
+            }
+        }
+        activateDiscoveryAfterCommit(discoveryDO, discoveryHandlerDO, proxySelectorDTO, replaceFallback);
+    }
+
+    private void activateDiscoveryAfterCommit(final DiscoveryDO discoveryDO, final DiscoveryHandlerDO discoveryHandlerDO,
+                                               final ProxySelectorDTO proxySelectorDTO, final boolean replaceFallback) {
+        DiscoveryProcessor discoveryProcessor = discoveryProcessorHolder.chooseProcessor(discoveryDO.getDiscoveryType());
+        Runnable activate = () -> {
+            if (replaceFallback) {
+                // Clear the previous LOCAL route even when the remote registry has no instances.
+                discoveryProcessor.removeSelectorUpstream(proxySelectorDTO);
+            }
+            discoveryProcessor.createDiscovery(discoveryDO);
+            discoveryProcessor.createProxySelector(DiscoveryTransfer.INSTANCE.mapToDTO(discoveryHandlerDO), proxySelectorDTO);
+        };
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            activate.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                // Watchers may synchronously persist upstreams; suspend the already committed transaction resources.
+                discoveryActivation.executeWithoutResult(status -> activate.run());
+            }
+        });
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public String delete(final String discoveryId) {
+    public String delete(final String discoveryId, final String namespaceId) {
         List<DiscoveryHandlerDO> discoveryHandlerDOS = discoveryHandlerMapper.selectByDiscoveryId(discoveryId);
         if (CollectionUtils.isNotEmpty(discoveryHandlerDOS)) {
             LOG.warn("shenyu this discovery has discoveryHandler can't be delete");
             throw new ShenyuException("shenyu this discovery has discoveryHandler can't be delete");
         }
         DiscoveryDO discoveryDO = discoveryMapper.selectById(discoveryId);
+        if (Objects.isNull(discoveryDO) || !Objects.equals(discoveryDO.getNamespaceId(), namespaceId)) {
+            LOG.warn("shenyu discovery {} is not found in namespace {}", discoveryId, namespaceId);
+            throw new ShenyuException("shenyu this discovery is not found in current namespace");
+        }
         DiscoveryProcessor discoveryProcessor = discoveryProcessorHolder.chooseProcessor(discoveryDO.getDiscoveryType());
         discoveryProcessor.removeDiscovery(discoveryDO);
-        discoveryMapper.delete(discoveryId);
+        discoveryMapper.delete(discoveryId, namespaceId);
         return ShenyuResultMessage.DELETE_SUCCESS;
     }
 
@@ -223,7 +349,8 @@ public class DiscoveryServiceImpl implements DiscoveryService {
             discoveryDO.setId(UUIDUtils.getInstance().generateShortUuid());
         }
         DiscoveryProcessor discoveryProcessor = discoveryProcessorHolder.chooseProcessor(discoveryDO.getDiscoveryType());
-        DiscoveryVO result = discoveryMapper.insert(discoveryDO) > 0 ? DiscoveryTransfer.INSTANCE.mapToVo(discoveryDO) : null;
+        DiscoveryVO result = discoveryMapper.insert(discoveryDO) > 0
+                ? maskReadProps(DiscoveryTransfer.INSTANCE.mapToVo(discoveryDO)) : null;
         discoveryProcessor.createDiscovery(discoveryDO);
         return result;
     }
@@ -233,6 +360,23 @@ public class DiscoveryServiceImpl implements DiscoveryService {
             return null;
         }
         Timestamp currentTime = new Timestamp(System.currentTimeMillis());
+        // snapshot the pre-update row so the runtime refresh can compare before against
+        // after; updateSelective skips null DTO fields, so null means "leave unchanged"
+        final DiscoveryDO existing = discoveryMapper.selectById(discoveryDTO.getId());
+        // a dashboard client that read a masked props and submits it back must not
+        // overwrite the stored credential with the placeholder
+        final String restoredProps = DiscoveryPropsMasker.restore(discoveryDTO.getProps(),
+                Objects.isNull(existing) ? null : existing.getProps());
+        // a placeholder whose key the stored props never carried has no value to restore;
+        // without this rejection the placeholder would be persisted as the real credential
+        if (Objects.isNull(restoredProps)
+                && DiscoveryPropsMasker.hasUnrestorablePlaceholder(discoveryDTO.getProps(),
+                        Objects.isNull(existing) ? null : existing.getProps())) {
+            throw new DiscoveryCredentialPlaceholderException();
+        }
+        if (Objects.nonNull(restoredProps)) {
+            discoveryDTO.setProps(restoredProps);
+        }
         DiscoveryDO discoveryDO = DiscoveryDO.builder()
                 .id(discoveryDTO.getId())
                 .discoveryName(discoveryDTO.getName())
@@ -242,7 +386,96 @@ public class DiscoveryServiceImpl implements DiscoveryService {
                 .namespaceId(discoveryDTO.getNamespaceId())
                 .dateUpdated(currentTime)
                 .build();
-        return discoveryMapper.updateSelective(discoveryDO) > 0 ? DiscoveryTransfer.INSTANCE.mapToVo(discoveryDO) : null;
+        if (discoveryMapper.updateSelective(discoveryDO) <= 0) {
+            return null;
+        }
+        refreshRuntimeRepository(existing, discoveryDO);
+        return maskReadProps(DiscoveryTransfer.INSTANCE.mapToVo(discoveryDO));
+    }
+
+    /**
+     * Mask the credential values of a read response VO. The transfer mapping itself stays
+     * plaintext because the configs export shares it and must carry real credentials.
+     */
+    private static DiscoveryVO maskReadProps(final DiscoveryVO discoveryVO) {
+        if (Objects.nonNull(discoveryVO)) {
+            discoveryVO.setProps(DiscoveryPropsMasker.mask(discoveryVO.getProps()));
+        }
+        return discoveryVO;
+    }
+
+    /**
+     * The cached runtime repository is created once per discovery id and never re-read its
+     * configuration, so a persisted server-list/props/type change must replace it; a
+     * name-only change keeps the live repository untouched.
+     */
+    private void refreshRuntimeRepository(final DiscoveryDO before, final DiscoveryDO after) {
+        if (Objects.isNull(before)) {
+            return;
+        }
+        final boolean configChanged = !Objects.equals(before.getServerList(), effective(after.getServerList(), before.getServerList()))
+                || !DiscoveryPropsMasker.propsEqual(before.getProps(), effective(after.getProps(), before.getProps()))
+                || !Objects.equals(before.getDiscoveryType(), effective(after.getDiscoveryType(), before.getDiscoveryType()));
+        if (configChanged) {
+            discoveryProcessorHolder.chooseProcessor(before.getDiscoveryType()).removeDiscovery(before);
+            final DiscoveryDO effectiveAfter = DiscoveryDO.builder()
+                    .id(after.getId())
+                    .discoveryName(effective(after.getDiscoveryName(), before.getDiscoveryName()))
+                    .discoveryType(effective(after.getDiscoveryType(), before.getDiscoveryType()))
+                    .pluginName(effective(after.getPluginName(), before.getPluginName()))
+                    .discoveryLevel(effective(after.getDiscoveryLevel(), before.getDiscoveryLevel()))
+                    .serverList(effective(after.getServerList(), before.getServerList()))
+                    .props(effective(after.getProps(), before.getProps()))
+                    .namespaceId(effective(after.getNamespaceId(), before.getNamespaceId()))
+                    .dateCreated(before.getDateCreated())
+                    .dateUpdated(after.getDateUpdated())
+                    .build();
+            final DiscoveryProcessor replacement = discoveryProcessorHolder.chooseProcessor(effectiveAfter.getDiscoveryType());
+            replacement.createDiscovery(effectiveAfter);
+            // createDiscovery only initializes the repository and resets the listener-key
+            // cache; the watchInstances subscriptions are installed per selector by
+            // createProxySelector, so re-bind every selector attached to this discovery or
+            // existing routes would stop receiving registry updates. Both relation kinds
+            // must be restored (see syncData): proxy-selector relations and ordinary
+            // selector relations synthesized into a ProxySelectorDTO
+            proxySelectorMapper.selectByDiscoveryId(effectiveAfter.getId()).forEach(proxySelector -> {
+                final DiscoveryHandlerDO handler = discoveryHandlerMapper.selectByProxySelectorId(proxySelector.getId());
+                replacement.createProxySelector(DiscoveryTransfer.INSTANCE.mapToDTO(handler), DiscoveryTransfer.INSTANCE.mapToDTO(proxySelector));
+            });
+            for (SelectorDO selector : selectorMapper.selectByDiscoveryId(effectiveAfter.getId())) {
+                final DiscoveryHandlerDO handler = discoveryHandlerMapper.selectBySelectorId(selector.getId());
+                if (Objects.isNull(handler)) {
+                    continue;
+                }
+                final ProxySelectorDTO synthesized = new ProxySelectorDTO();
+                synthesized.setPluginName(effectiveAfter.getPluginName());
+                synthesized.setName(selector.getSelectorName());
+                synthesized.setId(selector.getId());
+                synthesized.setNamespaceId(selector.getNamespaceId());
+                replacement.createProxySelector(DiscoveryTransfer.INSTANCE.mapToDTO(handler), synthesized);
+            }
+            // createDiscovery only initializes the repository and resets the listener-key
+            // cache; the watchInstances subscriptions are installed per proxy selector by
+            // createProxySelector, so re-bind every selector attached to this discovery
+            // or existing routes would stop receiving registry updates
+            for (DiscoveryHandlerDO handler : discoveryHandlerMapper.selectByDiscoveryId(effectiveAfter.getId())) {
+                final ProxySelectorDO proxySelector = proxySelectorMapper.selectByHandlerId(handler.getId());
+                if (Objects.isNull(proxySelector)) {
+                    continue;
+                }
+                replacement.createProxySelector(DiscoveryTransfer.INSTANCE.mapToDTO(handler),
+                        DiscoveryTransfer.INSTANCE.mapToDTO(proxySelector));
+            }
+            // createDiscovery only initializes the repository and resets the listener-key
+            // cache; the watchInstances subscriptions are installed per proxy selector by
+            // createProxySelector, so re-bind every selector attached to this discovery
+            // or existing routes would stop receiving registry updates
+
+        }
+    }
+
+    private static String effective(final String value, final String fallback) {
+        return Objects.isNull(value) ? fallback : value;
     }
 
     public void syncData(final List<DiscoveryDO> discoveryDOS) {
@@ -362,10 +595,20 @@ public class DiscoveryServiceImpl implements DiscoveryService {
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public String registerDefaultDiscovery(final String selectorId, final String pluginName, final String namespaceId) {
-        DiscoveryHandlerDO discoveryHandlerDB = discoveryHandlerMapper.selectBySelectorId(selectorId);
+        // Use the same selector lock as configured discovery registration, across Admin processes.
+        SelectorDO selector = selectorMapper.selectByIdForUpdate(selectorId);
+        PluginDO plugin = pluginMapper.selectByName(pluginName);
+        if (Objects.isNull(plugin) || Objects.isNull(selector) || !Objects.equals(namespaceId, selector.getNamespaceId())
+                || !Objects.equals(plugin.getId(), selector.getPluginId())) {
+            throw new ShenyuException("cannot register local discovery for selector " + selectorId);
+        }
+        DiscoveryHandlerDO discoveryHandlerDB = discoveryHandlerMapper.selectBySelectorIdForUpdate(selectorId);
         if (Objects.nonNull(discoveryHandlerDB)) {
-            return discoveryHandlerDB.getId();
+            DiscoveryDO discovery = discoveryMapper.selectByIdForUpdate(discoveryHandlerDB.getDiscoveryId());
+            return Objects.nonNull(discovery) && DiscoveryMode.LOCAL.name().equalsIgnoreCase(discovery.getDiscoveryType())
+                    ? discoveryHandlerDB.getId() : null;
         }
         DiscoveryDO discoveryDO = new DiscoveryDO();
         String discoveryId = UUIDUtils.getInstance().generateShortUuid();
@@ -391,6 +634,12 @@ public class DiscoveryServiceImpl implements DiscoveryService {
         discoveryRelDO.setPluginName(pluginName);
         discoveryRelMapper.insertSelective(discoveryRelDO);
         return discoveryHandlerId;
+    }
+
+    private boolean isDefaultLocalDiscovery(final DiscoveryDO discovery, final String pluginName) {
+        return Objects.nonNull(discovery) && DiscoveryMode.LOCAL.name().equalsIgnoreCase(discovery.getDiscoveryType())
+                && DiscoveryLevel.SELECTOR.getCode().equals(discovery.getDiscoveryLevel())
+                && (pluginName + "_default_discovery").equals(discovery.getDiscoveryName());
     }
 
     @Override
@@ -458,43 +707,42 @@ public class DiscoveryServiceImpl implements DiscoveryService {
             return ConfigImportResult.success();
         }
         Map<String, String> discoveryHandlerIdMapping = context.getDiscoveryHandlerIdMapping();
-        Map<String, List<DiscoveryDO>> pluginDiscoveryMap = discoveryMapper
+        Map<String, Set<String>> pluginDiscoveryMap = discoveryMapper
                 .selectAllByNamespaceId(namespace)
                 .stream()
-                .collect(Collectors.groupingBy(DiscoveryDO::getPluginName));
+                .collect(Collectors.groupingBy(DiscoveryDO::getPluginName,
+                        Collectors.mapping(DiscoveryDO::getDiscoveryName, Collectors.toSet())));
+        Map<String, Map<String, String>> importedHandlerIdMap = Maps.newHashMap();
         int successCount = 0;
         StringBuilder errorMsgBuilder = new StringBuilder();
         for (DiscoveryDTO discoveryDTO : discoveryList) {
             String pluginName = discoveryDTO.getPluginName();
             String discoveryName = discoveryDTO.getName();
-            Set<String> existDiscoveryNameSet = pluginDiscoveryMap
-                    .getOrDefault(pluginName, Lists.newArrayList())
-                    .stream()
-                    .map(DiscoveryDO::getDiscoveryName)
-                    .collect(Collectors.toSet());
+            Set<String> existDiscoveryNameSet = pluginDiscoveryMap.computeIfAbsent(pluginName, key -> new HashSet<>());
+            Map<String, String> importedHandlerIds = importedHandlerIdMap.computeIfAbsent(pluginName, key -> Maps.newHashMap());
             if (existDiscoveryNameSet.contains(discoveryName)) {
                 errorMsgBuilder
                         .append(discoveryName)
                         .append(",");
+                String importedHandlerId = importedHandlerIds.get(discoveryName);
+                if (Objects.nonNull(importedHandlerId) && Objects.nonNull(discoveryDTO.getDiscoveryHandler())) {
+                    discoveryHandlerIdMapping.put(discoveryDTO.getDiscoveryHandler().getId(), importedHandlerId);
+                }
                 continue;
             }
             String discoveryId = UUIDUtils.getInstance().generateShortUuid();
             discoveryDTO.setId(discoveryId);
             discoveryDTO.setNamespaceId(namespace);
-            create(discoveryDTO);
+            if (Objects.isNull(create(discoveryDTO))) {
+                continue;
+            }
+            existDiscoveryNameSet.add(discoveryName);
             successCount++;
             
             // import discovery handler data
-            String discoveryHandlerId = null;
-            if (Objects.nonNull(discoveryDTO.getDiscoveryHandler())) {
-                DiscoveryHandlerDO discoveryHandlerDO = DiscoveryTransfer
-                        .INSTANCE
-                        .mapToDO(discoveryDTO.getDiscoveryHandler());
-                discoveryHandlerDO.setDiscoveryId(discoveryId);
-                discoveryHandlerId = UUIDUtils.getInstance().generateShortUuid();
-                discoveryHandlerIdMapping.put(discoveryHandlerDO.getId(), discoveryHandlerId);
-                discoveryHandlerDO.setId(discoveryHandlerId);
-                discoveryHandlerMapper.insertSelective(discoveryHandlerDO);
+            String discoveryHandlerId = importDiscoveryHandler(discoveryDTO, context);
+            if (Objects.nonNull(discoveryHandlerId)) {
+                importedHandlerIds.put(discoveryName, discoveryHandlerId);
             }
             
             // import discovery rel data
@@ -503,12 +751,25 @@ public class DiscoveryServiceImpl implements DiscoveryService {
                         .INSTANCE
                         .mapToDO(discoveryDTO.getDiscoveryRel());
                 discoveryRelDO.setDiscoveryHandlerId(discoveryHandlerId);
-                Optional.ofNullable(discoveryRelDO.getSelectorId())
-                                .ifPresent(selectorId -> discoveryRelDO.setSelectorId(context.getSelectorIdMapping().get(selectorId)));
-                Optional.ofNullable(discoveryRelDO.getProxySelectorId())
-                        .ifPresent(proxySelectorId -> discoveryRelDO.setProxySelectorId(context.getProxySelectorIdMapping().get(proxySelectorId)));
-                discoveryRelDO.setId(UUIDUtils.getInstance().generateShortUuid());
-                discoveryRelMapper.insertSelective(discoveryRelDO);
+                // rels created for a TCP proxy selector store an empty selector_id ('' in the
+                // database, not NULL), so only a non-blank reference is a remappable target;
+                // blank references keep their exported shape
+                String remappedSelectorId = StringUtils.isBlank(discoveryRelDO.getSelectorId())
+                        ? discoveryRelDO.getSelectorId() : context.getSelectorIdMapping().get(discoveryRelDO.getSelectorId());
+                String remappedProxySelectorId = StringUtils.isBlank(discoveryRelDO.getProxySelectorId())
+                        ? discoveryRelDO.getProxySelectorId() : context.getProxySelectorIdMapping().get(discoveryRelDO.getProxySelectorId());
+                boolean selectorReferenceLost = StringUtils.isNotBlank(discoveryRelDO.getSelectorId()) && Objects.isNull(remappedSelectorId);
+                boolean proxySelectorReferenceLost = StringUtils.isNotBlank(discoveryRelDO.getProxySelectorId()) && Objects.isNull(remappedProxySelectorId);
+                if (Objects.isNull(discoveryHandlerId) || selectorReferenceLost || proxySelectorReferenceLost) {
+                    // the relation's target was not imported into this namespace; skip it instead
+                    // of persisting a row whose selector/proxy-selector reference was nulled by remapping
+                    LOG.warn("skip discovery rel of discovery [{}]: referenced selector/proxy selector was not imported", discoveryName);
+                } else {
+                    discoveryRelDO.setSelectorId(remappedSelectorId);
+                    discoveryRelDO.setProxySelectorId(remappedProxySelectorId);
+                    discoveryRelDO.setId(UUIDUtils.getInstance().generateShortUuid());
+                    discoveryRelMapper.insertSelective(discoveryRelDO);
+                }
             }
         }
         
@@ -518,5 +779,18 @@ public class DiscoveryServiceImpl implements DiscoveryService {
                     .fail(successCount, "import fail discovery: " + errorMsgBuilder);
         }
         return ConfigImportResult.success(successCount);
+    }
+
+    private String importDiscoveryHandler(final DiscoveryDTO discoveryDTO, final ConfigsImportContext context) {
+        if (Objects.isNull(discoveryDTO.getDiscoveryHandler())) {
+            return null;
+        }
+        DiscoveryHandlerDO discoveryHandlerDO = DiscoveryTransfer.INSTANCE.mapToDO(discoveryDTO.getDiscoveryHandler());
+        discoveryHandlerDO.setDiscoveryId(discoveryDTO.getId());
+        String discoveryHandlerId = UUIDUtils.getInstance().generateShortUuid();
+        context.getDiscoveryHandlerIdMapping().put(discoveryHandlerDO.getId(), discoveryHandlerId);
+        discoveryHandlerDO.setId(discoveryHandlerId);
+        discoveryHandlerMapper.insertSelective(discoveryHandlerDO);
+        return discoveryHandlerId;
     }
 }

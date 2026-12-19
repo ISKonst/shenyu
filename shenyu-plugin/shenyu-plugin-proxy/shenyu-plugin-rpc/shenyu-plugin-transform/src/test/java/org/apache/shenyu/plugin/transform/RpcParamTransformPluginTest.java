@@ -17,23 +17,33 @@
 
 package org.apache.shenyu.plugin.transform;
 
+import com.google.gson.JsonParser;
 import org.apache.shenyu.common.constant.Constants;
+import org.apache.shenyu.common.dto.ConditionData;
+import org.apache.shenyu.common.enums.MatchModeEnum;
 import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.enums.RpcTypeEnum;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
 import org.apache.shenyu.plugin.api.context.ShenyuContext;
+import org.apache.shenyu.plugin.base.condition.strategy.MatchStrategyFactory;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
+
+import java.net.URI;
+import java.util.List;
 
 import static org.mockito.Mockito.mock;
 
@@ -42,6 +52,9 @@ import static org.mockito.Mockito.mock;
  */
 @ExtendWith(MockitoExtension.class)
 public final class RpcParamTransformPluginTest {
+
+    private static final String ENCODED_PARAMS = "value=a%26b%3Dc&plus=a%2Bb&space=a+b&encoded=%2526"
+            + "&empty=&repeat=first&repeat=second";
     
     private ShenyuPluginChain chain;
     
@@ -74,6 +87,28 @@ public final class RpcParamTransformPluginTest {
         Assertions.assertEquals(PluginEnum.RPC_PARAM_TRANSFORM.getName(), result);
     }
     
+    @ParameterizedTest
+    @CsvSource({
+            "HTTP, true",
+            "SPRING_CLOUD, true",
+            "DUBBO, false",
+            "GRPC, false",
+            "TARS, false",
+            "SOFA, false"
+    })
+    public void testRequestMethodMatchingAndRpcTransformSkip(final RpcTypeEnum rpcType, final boolean expectedSkip) {
+        ServerWebExchange exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/echo"));
+        ShenyuContext context = new ShenyuContext();
+        context.setRpcType(rpcType.getName());
+        exchange.getAttributes().put(Constants.CONTEXT, context);
+
+        Assertions.assertTrue(matchesRequestMethod(exchange, "POST"));
+        Assertions.assertFalse(matchesRequestMethod(exchange, "GET"));
+        Assertions.assertFalse(matchesRequestMethod(exchange, "post"), "req_method equality is case-sensitive");
+        Assertions.assertFalse(matchesRequestMethod(exchange, rpcType.getName()));
+        Assertions.assertEquals(expectedSkip, rpcParamTransformPlugin.skip(exchange));
+    }
+
     /**
      * Test json body.
      */
@@ -95,13 +130,34 @@ public final class RpcParamTransformPluginTest {
     @Test
     public void testFormatBody() {
         final ServerWebExchange exchange = MockServerWebExchange.from(
-                MockServerHttpRequest.post("localhost").contentType(MediaType.APPLICATION_FORM_URLENCODED).body("test=test"));
+                MockServerHttpRequest.post("localhost").contentType(MediaType.APPLICATION_FORM_URLENCODED).body(ENCODED_PARAMS));
         Mockito.when(chain.execute(exchange)).thenReturn(Mono.empty());
         ShenyuContext context = new ShenyuContext();
         context.setRpcType(RpcTypeEnum.DUBBO.getName());
         exchange.getAttributes().put(Constants.CONTEXT, context);
         Mono<Void> result = rpcParamTransformPlugin.execute(exchange, chain);
         StepVerifier.create(result).expectSubscription().verifyComplete();
+        Assertions.assertEquals(JsonParser.parseString("{\"value\":\"a&b=c\",\"plus\":\"a+b\",\"space\":\"a b\","
+                        + "\"encoded\":\"%26\",\"empty\":\"\",\"repeat\":\"first\"}"),
+                JsonParser.parseString(exchange.getAttribute(Constants.PARAM_TRANSFORM)));
+    }
+
+    /**
+     * Test query parameters.
+     */
+    @Test
+    public void testQueryParams() {
+        ServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.method(HttpMethod.GET, URI.create("http://localhost/?" + ENCODED_PARAMS)).build());
+        Mockito.when(chain.execute(exchange)).thenReturn(Mono.empty());
+        ShenyuContext context = new ShenyuContext();
+        context.setRpcType(RpcTypeEnum.DUBBO.getName());
+        exchange.getAttributes().put(Constants.CONTEXT, context);
+        Mono<Void> result = rpcParamTransformPlugin.execute(exchange, chain);
+        StepVerifier.create(result).expectSubscription().verifyComplete();
+        Assertions.assertEquals(JsonParser.parseString("{\"value\":\"a&b=c\",\"plus\":\"a+b\",\"space\":\"a b\","
+                        + "\"encoded\":\"%26\",\"empty\":\"\",\"repeat\":\"second\"}"),
+                JsonParser.parseString(exchange.getAttribute(Constants.PARAM_TRANSFORM)));
     }
     
     /**
@@ -132,5 +188,14 @@ public final class RpcParamTransformPluginTest {
         exchange.getAttributes().put(Constants.CONTEXT, context);
         Mono<Void> result = rpcParamTransformPlugin.execute(exchange, chain);
         StepVerifier.create(result).expectSubscription().verifyComplete();
+    }
+
+    private static boolean matchesRequestMethod(final ServerWebExchange exchange, final String method) {
+        ConditionData condition = new ConditionData();
+        condition.setParamType("req_method");
+        condition.setOperator("=");
+        condition.setParamName("");
+        condition.setParamValue(method);
+        return MatchStrategyFactory.match(MatchModeEnum.AND.getCode(), List.of(condition), exchange);
     }
 }

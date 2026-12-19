@@ -35,7 +35,19 @@ import java.util.stream.Collectors;
  * An API bean maps a collection of API pairs whose information comes from a class.
  */
 public class ApiBean {
-    
+
+    /**
+     * Name of the property that carries the register switch.<br>
+     * Annotation processors write it and the metadata registrar reads it, so both sides have to share this name.
+     */
+    public static final String ENABLED_PROPERTY = "enabled";
+
+    /**
+     * The name processors wrote the register switch under before {@link #ENABLED_PROPERTY}.<br>
+     * The metadata registrar reads it only when the flag is absent under the current name.
+     */
+    public static final String LEGACY_ENABLED_PROPERTY = "enable";
+
     /**
      * client name.<br>
      * In general, it refers to the client type (RPC type), and users distinguish between multiple clients.
@@ -238,7 +250,8 @@ public class ApiBean {
     }
     
     /**
-     * deep copy.
+     * Copy API metadata for independent processing by another registrar.
+     * Bean and definition registration states intentionally restart at INIT; the bean instance and Methods are shared.
      *
      * @return ApiBean
      */
@@ -246,7 +259,7 @@ public class ApiBean {
         final ApiBean copy = new ApiBean(clientName, beanName, beanInstance, beanPath);
         beanProperties.forEach((k, v) -> copy.addProperties(k.toString(), Objects.toString(v)));
         for (ApiDefinition definition : apiDefinitions) {
-            final ApiDefinition newDefinition = new ApiDefinition(this, definition.apiMethod, definition.methodPath);
+            final ApiDefinition newDefinition = new ApiDefinition(copy, definition.apiMethod, definition.methodPath);
             definition.apiProperties.forEach((k, v) -> newDefinition.addProperties(k.toString(), Objects.toString(v)));
             copy.apiDefinitions.add(newDefinition);
         }
@@ -266,6 +279,7 @@ public class ApiBean {
         
         /**
          * The instance of the class in which the function resides.
+         * Assigned later when an initially unbound definition is supplied to the ApiBean list constructor.
          */
         private ApiBean apiBean;
         

@@ -17,9 +17,7 @@
 
 package org.apache.shenyu.plugin.wasm.base.handler;
 
-import io.github.kawamuray.wasmtime.Extern;
-import io.github.kawamuray.wasmtime.WasmFunctions;
-import io.github.kawamuray.wasmtime.WasmValType;
+import com.dylibso.chicory.runtime.ExportFunction;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
@@ -27,6 +25,7 @@ import org.apache.shenyu.plugin.base.handler.PluginDataHandler;
 import org.apache.shenyu.plugin.wasm.api.loader.WasmLoader;
 
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -47,10 +46,18 @@ public abstract class AbstractWasmPluginDataHandler extends WasmLoader implement
     protected static final String REMOVE_SELECTOR_METHOD_NAME = "removeSelector";
     
     protected static final Map<Long, RuleData> RULE_ARGUMENTS = new ConcurrentHashMap<>();
+
     
     protected static final String HANDLER_RULE_METHOD_NAME = "handlerRule";
     
     protected static final String REMOVE_RULE_METHOD_NAME = "removeRule";
+    
+    /**
+     * Argument ids key the shared static argument maps, and every call removes its entry in a
+     * finally block, so ids must be globally unique: overlapping calls with equal ids would
+     * overwrite each other's argument and the first cleanup would drop the other call's entry.
+     */
+    private static final AtomicLong NEXT_ARGUMENT_ID = new AtomicLong();
     
     @Override
     public void handlerPlugin(final PluginData pluginData) {
@@ -87,52 +94,58 @@ public abstract class AbstractWasmPluginDataHandler extends WasmLoader implement
         super.getWasmExtern(REMOVE_RULE_METHOD_NAME)
                 .ifPresent(handlerPlugin -> callWASI(ruleData, handlerPlugin));
     }
-    
-    private Long callWASI(final PluginData pluginData, final Extern execute) {
+
+    private Long callWASI(final PluginData pluginData, final ExportFunction execute) {
         // WASI cannot easily pass Java objects like JNI, here we pass Long as arg
         // then we can get the argument by Long
         final Long argumentId = getPluginArgumentId(pluginData);
         PLUGIN_ARGUMENTS.put(argumentId, pluginData);
         // call WASI function
-        WasmFunctions.consumer(super.getStore(), execute.func(), WasmValType.I64)
-                .accept(argumentId);
-        PLUGIN_ARGUMENTS.remove(argumentId);
+        try {
+            execute.apply(argumentId);
+        } finally {
+            PLUGIN_ARGUMENTS.remove(argumentId);
+        }
         return argumentId;
     }
-    
-    private Long callWASI(final RuleData ruleData, final Extern execute) {
+
+    private Long callWASI(final RuleData ruleData, final ExportFunction execute) {
         // WASI cannot easily pass Java objects like JNI, here we pass Long as arg
         // then we can get the argument by Long
         final Long argumentId = getRuleArgumentId(ruleData);
         RULE_ARGUMENTS.put(argumentId, ruleData);
         // call WASI function
-        WasmFunctions.consumer(super.getStore(), execute.func(), WasmValType.I64)
-                .accept(argumentId);
-        RULE_ARGUMENTS.remove(argumentId);
+        try {
+            execute.apply(argumentId);
+        } finally {
+            RULE_ARGUMENTS.remove(argumentId);
+        }
         return argumentId;
     }
-    
-    private Long callWASI(final SelectorData selectorData, final Extern execute) {
+
+    private Long callWASI(final SelectorData selectorData, final ExportFunction execute) {
         // WASI cannot easily pass Java objects like JNI, here we pass Long as arg
         // then we can get the argument by Long
         final Long argumentId = getSelectorArgumentId(selectorData);
         SELECTOR_ARGUMENTS.put(argumentId, selectorData);
         // call WASI function
-        WasmFunctions.consumer(super.getStore(), execute.func(), WasmValType.I64)
-                .accept(argumentId);
-        SELECTOR_ARGUMENTS.remove(argumentId);
+        try {
+            execute.apply(argumentId);
+        } finally {
+            SELECTOR_ARGUMENTS.remove(argumentId);
+        }
         return argumentId;
     }
     
     protected Long getPluginArgumentId(final PluginData pluginData) {
-        return 0L;
+        return NEXT_ARGUMENT_ID.incrementAndGet();
     }
     
     protected Long getSelectorArgumentId(final SelectorData selectorData) {
-        return 0L;
+        return NEXT_ARGUMENT_ID.incrementAndGet();
     }
     
     protected Long getRuleArgumentId(final RuleData ruleData) {
-        return 0L;
+        return NEXT_ARGUMENT_ID.incrementAndGet();
     }
 }

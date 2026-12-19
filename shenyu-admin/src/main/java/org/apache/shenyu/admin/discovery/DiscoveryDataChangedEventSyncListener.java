@@ -25,6 +25,9 @@ import org.apache.shenyu.admin.discovery.parse.KeyValueParser;
 import org.apache.shenyu.admin.listener.DataChangedEvent;
 import org.apache.shenyu.admin.mapper.DiscoveryUpstreamMapper;
 import org.apache.shenyu.admin.model.entity.DiscoveryUpstreamDO;
+import org.apache.shenyu.admin.model.enums.EventTypeEnum;
+import org.apache.shenyu.admin.model.event.discovery.DiscoveryStreamUpdatedEvent;
+import org.apache.shenyu.admin.service.fencing.RegistrationFencingGuard;
 import org.apache.shenyu.admin.transfer.DiscoveryTransfer;
 import org.apache.shenyu.common.dto.DiscoverySyncData;
 import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
@@ -36,15 +39,15 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.sql.Timestamp;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
-
-import static org.apache.shenyu.common.constant.Constants.SYS_DEFAULT_NAMESPACE_ID;
 
 /**
  * DiscoveryHandler.
@@ -63,16 +66,38 @@ public class DiscoveryDataChangedEventSyncListener implements DataChangedEventLi
 
     private final String discoveryId;
 
+    private final RegistrationFencingGuard registrationFencingGuard;
+
     public DiscoveryDataChangedEventSyncListener(final ApplicationEventPublisher eventPublisher,
                                                  final DiscoveryUpstreamMapper discoveryUpstreamMapper,
                                                  final KeyValueParser keyValueParser,
                                                  final DiscoverySyncData contextInfo,
                                                  final String discoveryId) {
-        this.discoverySyncDataList = new ArrayList<>();
+        this(eventPublisher, discoveryUpstreamMapper, keyValueParser, contextInfo, discoveryId, null);
+    }
+
+    /**
+     * Create a provider listener with a selector write guard.
+     *
+     * @param eventPublisher event publisher
+     * @param discoveryUpstreamMapper discovery upstream mapper
+     * @param keyValueParser provider value parser
+     * @param contextInfo listener context
+     * @param discoveryId discovery id
+     * @param registrationFencingGuard selector write guard
+     */
+    public DiscoveryDataChangedEventSyncListener(final ApplicationEventPublisher eventPublisher,
+                                                 final DiscoveryUpstreamMapper discoveryUpstreamMapper,
+                                                 final KeyValueParser keyValueParser,
+                                                 final DiscoverySyncData contextInfo,
+                                                 final String discoveryId,
+                                                 final RegistrationFencingGuard registrationFencingGuard) {
+        this.discoverySyncDataList = new CopyOnWriteArrayList<>();
         this.eventPublisher = eventPublisher;
         this.keyValueParser = keyValueParser;
         this.discoveryId = discoveryId;
         this.discoveryUpstreamMapper = discoveryUpstreamMapper;
+        this.registrationFencingGuard = registrationFencingGuard;
         discoverySyncDataList.add(contextInfo);
     }
 
@@ -93,6 +118,9 @@ public class DiscoveryDataChangedEventSyncListener implements DataChangedEventLi
 
     private void syncData0(final DiscoveryDataChangedEvent event, final DiscoverySyncData discoverySyncData, final DiscoveryDataChangedEvent.Event currentEvent) {
         final DiscoverySyncData syncData = buildProxySelectorData(discoverySyncData, event.getValue());
+        if (Objects.nonNull(registrationFencingGuard)) {
+            registrationFencingGuard.assertSelectorWriteAllowed(syncData.getSelectorId());
+        }
         final List<DiscoveryUpstreamData> upstreamDataList = syncData.getUpstreamDataList();
         if (CollectionUtils.isEmpty(upstreamDataList)) {
             LOG.warn("Discover EventSync proxySelectorData discoveryUpstreamList is empty syncData {}", syncData);
@@ -119,6 +147,7 @@ public class DiscoveryDataChangedEventSyncListener implements DataChangedEventLi
             case UPDATED:
                 upstreamDataList.stream().map(DiscoveryTransfer.INSTANCE::mapToDo).forEach(discoveryUpstreamDO -> {
                     discoveryUpstreamDO.setDiscoveryHandlerId(discoveryHandlerId);
+                    discoveryUpstreamDO.setDateUpdated(new Timestamp(System.currentTimeMillis()));
                     int effect = discoveryUpstreamMapper.updateDiscoveryHandlerIdAndUrl(discoveryUpstreamDO);
                     LOG.info("[DiscoveryDataChangedEventSyncListener] UPDATE Upstream {}, effect = {} ", discoveryUpstreamDO.getUpstreamUrl(), effect);
                 });
@@ -134,15 +163,38 @@ public class DiscoveryDataChangedEventSyncListener implements DataChangedEventLi
             default:
                 throw new IllegalStateException("DiscoveryDataChangedEventSyncListener find IllegalState");
         }
+        // Registry events contain individual instances, but gateways consume a complete snapshot.
+        syncData.setUpstreamDataList(discoveryUpstreamMapper.selectByDiscoveryHandlerId(discoveryHandlerId).stream()
+                .map(DiscoveryTransfer.INSTANCE::mapToData).collect(Collectors.toList()));
+        if (TransactionSynchronizationManager.isActualTransactionActive()
+                && TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    refreshHealthSnapshot(syncData);
+                }
+            });
+        } else {
+            refreshHealthSnapshot(syncData);
+        }
         DataChangedEvent dataChangedEvent = new DataChangedEvent(ConfigGroupEnum.DISCOVER_UPSTREAM, DataEventTypeEnum.UPDATE, Collections.singletonList(syncData));
         eventPublisher.publishEvent(dataChangedEvent);
+    }
+
+    private void refreshHealthSnapshot(final DiscoverySyncData syncData) {
+        try {
+            eventPublisher.publishEvent(new DiscoveryStreamUpdatedEvent(syncData, EventTypeEnum.UPDATE));
+        } catch (RuntimeException ex) {
+            // A local refresh failure must not prevent delivery of the committed discovery snapshot.
+            LOG.warn("Failed to refresh health-check upstreams for selector {}", syncData.getSelectorId(), ex);
+        }
     }
 
     private DiscoverySyncData buildProxySelectorData(final DiscoverySyncData discoverySyncData, final String value) {
         List<DiscoveryUpstreamData> discoveryUpstreamDTOS = keyValueParser.parseValue(value);
         discoveryUpstreamDTOS.forEach(discoveryUpstreamData -> {
             if (StringUtils.isBlank(discoveryUpstreamData.getNamespaceId())) {
-                discoveryUpstreamData.setNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
+                discoveryUpstreamData.setNamespaceId(discoverySyncData.getNamespaceId());
             }
         });
         discoveryUpstreamDTOS = discoveryUpstreamDTOS.stream()

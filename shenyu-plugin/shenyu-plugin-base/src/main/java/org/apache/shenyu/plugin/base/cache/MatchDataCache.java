@@ -18,7 +18,9 @@
 package org.apache.shenyu.plugin.base.cache;
 
 import com.google.common.collect.Maps;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.common.cache.WindowTinyLFUMap;
+import org.apache.shenyu.common.config.ShenyuConfig;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.utils.MapUtils;
@@ -43,7 +45,7 @@ public final class MatchDataCache {
     
     /**
      * plugin name -> LRU Map.
-     * LRU Map: path -> rule data.
+     * LRU Map: path or selector-scoped path -> rule data.
      */
     private static final ConcurrentMap<String, Map<String, RuleData>> RULE_DATA_MAP = Maps.newConcurrentMap();
 
@@ -75,19 +77,28 @@ public final class MatchDataCache {
      * @param selectorId selector id
      */
     public void removeSelectorData(final String pluginName, final String selectorId) {
+        if (StringUtils.isBlank(pluginName)) {
+            // a dangling selector carries no plugin name, so its entries may live under any plugin bucket
+            SELECTOR_DATA_MAP.values().forEach(pathSelectorCache ->
+                    pathSelectorCache.entrySet().removeIf(entry -> selectorId.equals(entry.getValue().getId())));
+            return;
+        }
         Map<String, SelectorData> pathSelectorCache = SELECTOR_DATA_MAP.get(pluginName);
         if (Objects.isNull(pathSelectorCache) || pathSelectorCache.isEmpty()) {
             return;
         }
         pathSelectorCache.entrySet().removeIf(entry -> selectorId.equals(entry.getValue().getId()));
     }
-    
+
     /**
      * remove empty selector data.
      *
      * @param pluginName plugin name
      */
     public void removeEmptySelectorData(final String pluginName) {
+        if (StringUtils.isBlank(pluginName)) {
+            return;
+        }
         Map<String, SelectorData> pathSelectorCache = SELECTOR_DATA_MAP.get(pluginName);
         if (Objects.isNull(pathSelectorCache) || pathSelectorCache.isEmpty()) {
             return;
@@ -111,8 +122,21 @@ public final class MatchDataCache {
      * @param maximumSize maximumSize
      */
     public void cacheSelectorData(final String path, final SelectorData selectorData, final int initialCapacity, final long maximumSize) {
+        cacheSelectorData(path, selectorData, initialCapacity, maximumSize, new ShenyuConfig.MatchCacheConfig().getTtl());
+    }
+
+    /**
+     * Cache selector data with a bounded lifetime.
+     *
+     * @param path the path
+     * @param selectorData the selector data
+     * @param initialCapacity initial capacity
+     * @param maximumSize maximum size
+     * @param ttl lifetime in milliseconds
+     */
+    public void cacheSelectorData(final String path, final SelectorData selectorData, final int initialCapacity, final long maximumSize, final long ttl) {
         MapUtils.computeIfAbsent(SELECTOR_DATA_MAP, selectorData.getPluginName(), map ->
-                new WindowTinyLFUMap<>(initialCapacity, maximumSize, Boolean.FALSE)).put(path, selectorData);
+                new WindowTinyLFUMap<>(initialCapacity, ttl, maximumSize, Boolean.FALSE)).put(path, selectorData);
     }
 
     /**
@@ -136,8 +160,36 @@ public final class MatchDataCache {
      * @param maximumSize maximum size
      */
     public void cacheRuleData(final String path, final RuleData ruleData, final int initialCapacity, final long maximumSize) {
+        cacheRuleData(path, ruleData, initialCapacity, maximumSize, new ShenyuConfig.MatchCacheConfig().getTtl());
+    }
+
+    /**
+     * Cache rule data with a bounded lifetime.
+     *
+     * @param path the path
+     * @param ruleData the rule data
+     * @param initialCapacity initial capacity
+     * @param maximumSize maximum size
+     * @param ttl lifetime in milliseconds
+     */
+    public void cacheRuleData(final String path, final RuleData ruleData, final int initialCapacity, final long maximumSize, final long ttl) {
         MapUtils.computeIfAbsent(RULE_DATA_MAP, ruleData.getPluginName(), map ->
-                new WindowTinyLFUMap<>(initialCapacity, maximumSize, Boolean.FALSE)).put(path, ruleData);
+                new WindowTinyLFUMap<>(initialCapacity, ttl, maximumSize, Boolean.FALSE)).put(path, ruleData);
+    }
+
+    /**
+     * Cache a rule match within its selected selector, retaining the per-plugin size bound.
+     *
+     * @param selectorId selected selector id
+     * @param path request path
+     * @param ruleData matched rule or negative result
+     * @param initialCapacity initial capacity
+     * @param maximumSize maximum size per plugin
+     * @param ttl lifetime in milliseconds
+     */
+    public void cacheRuleData(final String selectorId, final String path, final RuleData ruleData,
+                              final int initialCapacity, final long maximumSize, final long ttl) {
+        cacheRuleData(ruleCacheKey(selectorId, path), ruleData, initialCapacity, maximumSize, ttl);
     }
     
     /**
@@ -156,13 +208,19 @@ public final class MatchDataCache {
      * @param ruleId ruleId
      */
     public void removeRuleData(final String pluginName, final String ruleId) {
+        if (StringUtils.isBlank(pluginName)) {
+            // a rule of a deleted plugin carries no plugin name, so its entries may live under any plugin bucket
+            RULE_DATA_MAP.values().forEach(pathRuleDataCache ->
+                    pathRuleDataCache.entrySet().removeIf(entry -> ruleId.equals(entry.getValue().getId())));
+            return;
+        }
         Map<String, RuleData> pathRuleDataCache = RULE_DATA_MAP.get(pluginName);
         if (Objects.isNull(pathRuleDataCache) || pathRuleDataCache.isEmpty()) {
             return;
         }
         pathRuleDataCache.entrySet().removeIf(entry -> ruleId.equals(entry.getValue().getId()));
     }
-    
+
     /**
      * remove rule data by selector.
      *
@@ -170,19 +228,28 @@ public final class MatchDataCache {
      * @param selectorId selectorId
      */
     public void removeRuleDataBySelector(final String pluginName, final String selectorId) {
+        if (StringUtils.isBlank(pluginName)) {
+            // a dangling selector carries no plugin name, so its rule entries may live under any plugin bucket
+            RULE_DATA_MAP.values().forEach(pathRuleDataCache ->
+                    pathRuleDataCache.entrySet().removeIf(entry -> selectorId.equals(entry.getValue().getSelectorId())));
+            return;
+        }
         Map<String, RuleData> pathRuleDataCache = RULE_DATA_MAP.get(pluginName);
         if (Objects.isNull(pathRuleDataCache) || pathRuleDataCache.isEmpty()) {
             return;
         }
         pathRuleDataCache.entrySet().removeIf(entry -> selectorId.equals(entry.getValue().getSelectorId()));
     }
-    
+
     /**
      * remove empty rule data.
      *
      * @param pluginName plugin name
      */
     public void removeEmptyRuleData(final String pluginName) {
+        if (StringUtils.isBlank(pluginName)) {
+            return;
+        }
         Map<String, RuleData> pathRuleDataCache = RULE_DATA_MAP.get(pluginName);
         if (Objects.isNull(pathRuleDataCache) || pathRuleDataCache.isEmpty()) {
             return;
@@ -207,6 +274,22 @@ public final class MatchDataCache {
     public RuleData obtainRuleData(final String pluginName, final String path) {
         final Map<String, RuleData> lruMap = RULE_DATA_MAP.get(pluginName);
         return Optional.ofNullable(lruMap).orElse(Maps.newHashMap()).get(path);
+    }
+
+    /**
+     * Obtain a rule match for the selected selector and request path.
+     *
+     * @param pluginName plugin name
+     * @param selectorId selected selector id
+     * @param path request path
+     * @return matched rule or negative result
+     */
+    public RuleData obtainRuleData(final String pluginName, final String selectorId, final String path) {
+        return obtainRuleData(pluginName, ruleCacheKey(selectorId, path));
+    }
+
+    private static String ruleCacheKey(final String selectorId, final String path) {
+        return selectorId.length() + ":" + selectorId + path;
     }
     
     /**

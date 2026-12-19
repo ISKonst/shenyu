@@ -24,11 +24,21 @@ import org.apache.shenyu.plugin.mock.api.MockRequest;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.mockito.MockedStatic;
 import org.springframework.expression.spel.SpelEvaluationException;
 
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.Arrays;
+import java.util.Locale;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.allOf;
@@ -39,10 +49,13 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.matchesRegex;
 import static org.hamcrest.Matchers.oneOf;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrowsExactly;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 /**
  * ExpressionGeneratorTest.
@@ -97,6 +110,24 @@ public class ExpressionGeneratorTest {
     }
     
     @Test
+    @ResourceLock(Resources.LOCALE)
+    public void testCurrentTimeUsesCalendarYearByDefault() {
+        LocalDateTime now = LocalDateTime.of(2025, 12, 31, 13, 14, 15);
+        Locale originalFormatLocale = Locale.getDefault(Locale.Category.FORMAT);
+        try (MockedStatic<LocalDateTime> time = mockStatic(LocalDateTime.class, CALLS_REAL_METHODS)) {
+            Locale.setDefault(Locale.Category.FORMAT, Locale.US);
+            time.when(LocalDateTime::now).thenReturn(now);
+
+            assertEquals("\"2025-12-31 13:14:15\"", GeneratorFactory.dealRule("${current}", mockRequest));
+            // With Locale.US, December 31, 2025 belongs to week-based year 2026.
+            assertEquals("\"2026-12-31\"", generator.generate("expression|#current('YYYY-MM-dd')", mockRequest));
+            assertEquals("\"2025-12-31 13:14:15\"", generator.generate("expression|#current()", mockRequest));
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, originalFormatLocale);
+        }
+    }
+
+    @Test
     public void testEmailTimeGenerate() {
         assertNotNull(generator.generate("expression|#email()", mockRequest));
     }
@@ -119,12 +150,13 @@ public class ExpressionGeneratorTest {
     public void testRandomDoubleGenerate() {
         double min = 10.5;
         double max = 12.0;
-        String doubleValue = generator.generate(String.format("expression|#double(%f,%f)", min, max), mockRequest);
+        String doubleValue = generator.generate("expression|#double(10.5,12.0)", mockRequest);
         assertThat(Double.valueOf(doubleValue), allOf(greaterThanOrEqualTo(min), lessThanOrEqualTo(max)));
         
-        doubleValue = generator.generate("expression|#double(10.5,12.0,'￥%.2f')", mockRequest);
-        assertThat(Double.valueOf(doubleValue.substring(1)), allOf(greaterThanOrEqualTo(min), lessThanOrEqualTo(max)));
-        assertThat(doubleValue, matchesRegex("^￥\\d+.\\d{2}$"));
+        String rule = "|#double(10.5,10.5,'￥%.2f')";
+        String expected = JsonUtils.toJson(String.format("￥%.2f", min));
+        assertEquals(expected, generator.generate("expression" + rule, mockRequest));
+        assertEquals(expected, new StandardExpressionGenerator().generate("standardSPELExpression" + rule, mockRequest));
     }
     
     @Test
@@ -182,6 +214,57 @@ public class ExpressionGeneratorTest {
         assertThat(generator.generate("expression|#req.json.address.country", mockRequest),
                 is("\"CHINA\""));
     }
+
+    @Test
+    public void testGenerateDataFromUrlEncodedForm() {
+        MockRequest formRequest = MockRequest.Builder.builder()
+                .body("name=shenyu&message=hello+world".getBytes(StandardCharsets.UTF_8))
+                .build();
+
+        assertThat(generator.generate("expression|#req.forms['name']", formRequest), is("\"shenyu\""));
+        assertThat(generator.generate("expression|#req.forms.message", formRequest), is("\"hello world\""));
+    }
+
+    @Test
+    public void testGenerateDataFromReqConcurrently() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            assertConcurrentRequestValues(executor, generator, "expression|#req.json.value");
+            assertConcurrentRequestValues(executor, new StandardExpressionGenerator(), "standardSPELExpression|#req.json.value");
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private void assertConcurrentRequestValues(final ExecutorService executor, final Generator<String> testGenerator,
+                                               final String rule) throws Exception {
+        for (int i = 0; i < 100; i++) {
+            MockRequest firstRequest = createRequest("first");
+            MockRequest secondRequest = createRequest("second");
+            CyclicBarrier barrier = new CyclicBarrier(2);
+
+            Future<String> firstResult = submitRequest(executor, testGenerator, rule, firstRequest, barrier);
+            Future<String> secondResult = submitRequest(executor, testGenerator, rule, secondRequest, barrier);
+
+            assertEquals("\"first\"", firstResult.get(5, TimeUnit.SECONDS));
+            assertEquals("\"second\"", secondResult.get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private Future<String> submitRequest(final ExecutorService executor, final Generator<String> testGenerator,
+                                         final String rule,
+                                         final MockRequest mockRequest, final CyclicBarrier barrier) {
+        return executor.submit(() -> {
+            barrier.await();
+            return testGenerator.generate(rule, mockRequest);
+        });
+    }
+
+    private MockRequest createRequest(final String value) {
+        byte[] body = ("{\"value\":\"" + value + "\"}").getBytes(StandardCharsets.UTF_8);
+        return MockRequest.Builder.builder().body(body).build();
+    }
     
     @Test
     public void testZhDataGenerate() {
@@ -189,7 +272,8 @@ public class ExpressionGeneratorTest {
         int minLength = 10;
         int maxLength = 20;
         String val = generator.generate(String.format("expression|#zh(%d,%d)", minLength, maxLength), mockRequest);
-        assertThat(val.length(), allOf(greaterThanOrEqualTo(minLength), lessThanOrEqualTo(maxLength)));
+        // same contract as testEnDataGenerate: the quoted content spans [min, max] inclusively
+        assertThat(val, matchesRegex("\"[\\u4e00-\\u9fa5]{" + minLength + "," + maxLength + "}\""));
     }
     
     @Test
@@ -201,9 +285,11 @@ public class ExpressionGeneratorTest {
     
     @Test
     public void testSafe() {
-        final String command = "T(java.lang.Runtime).getRuntime().exec(\"ls\")";
+        final boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
+        final String nativeCmd = isWindows ? "cmd /c dir" : "ls";
+        final String command = "T(java.lang.Runtime).getRuntime().exec(\"" + nativeCmd + "\")";
 
-        assertDoesNotThrow(() -> assertNotNull(Runtime.getRuntime().exec("ls")));
+        assertDoesNotThrow(() -> assertNotNull(Runtime.getRuntime().exec(nativeCmd)));
 
         final StandardExpressionGenerator standardExpressionGenerator = new StandardExpressionGenerator();
         final String generate = standardExpressionGenerator.generate("standardSPELExpression|" + command, mockRequest);

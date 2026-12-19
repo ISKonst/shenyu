@@ -36,6 +36,7 @@ import org.apache.shenyu.plugin.jwt.strategy.JwtConvertStrategyFactory;
 import org.apache.shenyu.plugin.jwt.strategy.JwtPayloadParseStrategy;
 import org.apache.shenyu.plugin.jwt.strategy.JwtPayloadParseStrategyFactory;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
@@ -57,7 +58,7 @@ public class JwtPlugin extends AbstractShenyuPlugin {
         String authorization = exchange.getRequest().getHeaders().getFirst(HttpHeaders.AUTHORIZATION);
         String token = exchange.getRequest().getHeaders().getFirst(TOKEN);
         // check secreteKey
-        if (StringUtils.isEmpty(jwtConfig.getSecretKey())) {
+        if (Objects.isNull(jwtConfig) || StringUtils.isEmpty(jwtConfig.getSecretKey())) {
             Object error = ShenyuResultWrap.error(exchange, ShenyuResultEnum.SECRET_KEY_MUST_BE_CONFIGURED);
             return WebFluxResultUtils.result(exchange, error);
         }
@@ -65,6 +66,14 @@ public class JwtPlugin extends AbstractShenyuPlugin {
         String finalAuthorization = compatible(token, authorization);
         Map<String, Object> jwtBody = parseJwtPayload(finalAuthorization, jwtConfig);
         if (Objects.isNull(jwtBody)) {
+            exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
+            if (!exchange.getResponse().getHeaders().containsKey(HttpHeaders.WWW_AUTHENTICATE)) {
+                String challenge = AUTH2_TOKEN;
+                if (Objects.nonNull(jwtConfig.getResourceMetadataUrl())) {
+                    challenge += " resource_metadata=\"" + jwtConfig.getResourceMetadataUrl() + "\"";
+                }
+                exchange.getResponse().getHeaders().set(HttpHeaders.WWW_AUTHENTICATE, challenge);
+            }
             Object error = ShenyuResultWrap.error(exchange, ShenyuResultEnum.ERROR_TOKEN);
             return WebFluxResultUtils.result(exchange, error);
         }
@@ -98,19 +107,21 @@ public class JwtPlugin extends AbstractShenyuPlugin {
      * @return the authorization after processing
      */
     private String compatible(final String token, final String authorization) {
-        String finalAuthorization;
         if (StringUtils.isNotEmpty(token)) {
-            finalAuthorization = token;
-        } else if (StringUtils.isNotEmpty(authorization)) {
-            finalAuthorization = authorization;
-        } else {
+            return token;
+        }
+        if (StringUtils.isEmpty(authorization)) {
             return null;
         }
-        return isAuth2(finalAuthorization) ? finalAuthorization.split(" ")[1] : finalAuthorization;
+        if (isAuth2(authorization)) {
+            String jwtToken = authorization.substring(AUTH2_TOKEN.length()).trim();
+            return StringUtils.isEmpty(jwtToken) ? null : jwtToken;
+        }
+        return authorization;
     }
 
     private boolean isAuth2(final String authorization) {
-        return authorization.contains(AUTH2_TOKEN);
+        return StringUtils.startsWithIgnoreCase(authorization, AUTH2_TOKEN + " ");
     }
 
     /**

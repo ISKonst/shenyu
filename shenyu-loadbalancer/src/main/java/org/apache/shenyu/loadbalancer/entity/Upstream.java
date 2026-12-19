@@ -19,6 +19,7 @@ package org.apache.shenyu.loadbalancer.entity;
 
 import org.apache.commons.lang3.StringUtils;
 
+import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -30,15 +31,31 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class Upstream {
 
+    private static final String DEFAULT_PROTOCOL = "http://";
+
+    private static final String COLON = ":";
+
+    private static final String INSTANCE_ID_DELIMITER = "#";
+
     /**
-     * protocol.
+     * protocol (updated only under discovery cache synchronization while request readers read lock-free).
      */
-    private final String protocol;
+    private volatile String protocol;
+
+    /**
+     * Normalized protocol prefix, refreshed when discovery updates the protocol.
+     */
+    private transient volatile String protocolPrefix;
 
     /**
      * url.
      */
-    private String url;
+    private volatile String url;
+
+    /**
+     * One selector-scoped domain key, bounded by this upstream's lifetime.
+     */
+    private transient volatile SelectorKey selectorKey;
 
     /**
      * weight.
@@ -58,7 +75,7 @@ public final class Upstream {
     /**
      * warmup.
      */
-    private final int warmup;
+    private volatile int warmup;
 
     /**
      * healthy.
@@ -78,12 +95,20 @@ public final class Upstream {
     /**
      * group.
      */
-    private String group;
+    private volatile String group;
 
     /**
      * version.
      */
-    private String version;
+    private volatile String version;
+
+    /**
+     * Optional backing instance identifier (such as a Kubernetes Pod UID) to prevent
+     * stale health/breaker/load state reuse when an IP:port is reassigned to a new instance.
+     */
+    private final String instanceId;
+
+    private transient volatile UpstreamIdentity identity;
 
     /**
      * ewma value.
@@ -103,9 +128,26 @@ public final class Upstream {
     /**
      * this is gray.
      */
-    private boolean gray;
+    private volatile boolean gray;
+
+    /**
+     * health check enabled.
+     */
+    private boolean healthCheckEnabled = true;
+
+    /**
+     * draining: alive, but excluded from new selections (#8042).
+     */
+    private volatile boolean draining;
+
+    /**
+     * ready: alive and ready to receive new work; false excludes new selections (#8042).
+     */
+    private volatile boolean ready = true;
     
-    private Map<String, String> metadata = new ConcurrentHashMap<>();
+    private volatile Map<String, String> labels = Collections.emptyMap();
+
+    private volatile Map<String, String> metadata = new ConcurrentHashMap<>();
     
     
     /**
@@ -119,6 +161,7 @@ public final class Upstream {
 
     private Upstream(final Builder builder) {
         this.protocol = builder.protocol;
+        this.protocolPrefix = normalizeProtocol(builder.protocol);
         this.url = builder.url;
         this.weight = builder.weight;
         this.status = builder.status;
@@ -126,9 +169,31 @@ public final class Upstream {
         this.warmup = builder.warmup;
         this.group = builder.group;
         this.version = builder.version;
+        this.instanceId = StringUtils.trimToNull(builder.instanceId);
         this.gray = builder.gray;
+        this.healthCheckEnabled = builder.healthCheckEnabled;
+        this.draining = builder.draining;
+        this.ready = builder.ready;
     }
     
+    /**
+     * Gets upstream labels independently of scalar metadata.
+     *
+     * @return immutable upstream labels
+     */
+    public Map<String, String> getLabels() {
+        return labels;
+    }
+
+    /**
+     * Sets an immutable snapshot of upstream labels.
+     *
+     * @param labels upstream labels
+     */
+    public void setLabels(final Map<String, String> labels) {
+        this.labels = Map.copyOf(labels);
+    }
+
     /**
      * Gets protocol.
      *
@@ -136,6 +201,22 @@ public final class Upstream {
      */
     public String getProtocol() {
         return protocol;
+    }
+
+    /**
+     * Refreshes protocol and cached addressing without replacing runtime state.
+     *
+     * <p>Discovery synchronization invokes this under the upstream cache lock while
+     * request threads read {@code protocol}, {@code protocolPrefix}, {@code selectorKey},
+     * and {@code identity} lock-free.</p>
+     *
+     * @param protocol the protocol
+     */
+    public void setProtocol(final String protocol) {
+        this.protocolPrefix = normalizeProtocol(protocol);
+        this.protocol = protocol;
+        this.selectorKey = null;
+        this.identity = null;
     }
     
     /**
@@ -173,6 +254,15 @@ public final class Upstream {
     public int getWarmup() {
         return warmup;
     }
+
+    /**
+     * Sets warmup.
+     *
+     * @param warmup the warmup
+     */
+    public void setWarmup(final int warmup) {
+        this.warmup = warmup;
+    }
     
     /**
      * Gets url.
@@ -190,6 +280,8 @@ public final class Upstream {
      */
     public void setUrl(final String url) {
         this.url = url;
+        this.selectorKey = null;
+        this.identity = null;
     }
     
     /**
@@ -226,6 +318,60 @@ public final class Upstream {
      */
     public void setHealthy(final boolean healthy) {
         this.healthy = healthy;
+    }
+
+    /**
+     * Is health check enabled.
+     *
+     * @return the boolean
+     */
+    public boolean isHealthCheckEnabled() {
+        return healthCheckEnabled;
+    }
+
+    /**
+     * Sets health check enabled.
+     *
+     * @param healthCheckEnabled the health check enabled
+     */
+    public void setHealthCheckEnabled(final boolean healthCheckEnabled) {
+        this.healthCheckEnabled = healthCheckEnabled;
+    }
+
+    /**
+     * Whether the upstream is draining: alive but excluded from new selections.
+     *
+     * @return the draining
+     */
+    public boolean isDraining() {
+        return draining;
+    }
+
+    /**
+     * Sets draining.
+     *
+     * @param draining the draining
+     */
+    public void setDraining(final boolean draining) {
+        this.draining = draining;
+    }
+
+    /**
+     * Whether the upstream is ready to receive new work.
+     *
+     * @return the ready
+     */
+    public boolean isReady() {
+        return ready;
+    }
+
+    /**
+     * Sets ready.
+     *
+     * @param ready the ready
+     */
+    public void setReady(final boolean ready) {
+        this.ready = ready;
     }
     
     /**
@@ -280,6 +426,7 @@ public final class Upstream {
      */
     public void setGroup(final String group) {
         this.group = group;
+        this.identity = null;
     }
     
     /**
@@ -298,6 +445,7 @@ public final class Upstream {
      */
     public void setVersion(final String version) {
         this.version = version;
+        this.identity = null;
     }
     
     /**
@@ -445,13 +593,9 @@ public final class Upstream {
      * @return domain string
      */
     public String buildDomain() {
-        String protocol = this.getProtocol();
-        if (StringUtils.isBlank(protocol)) {
-            protocol = "http://";
-        }
-        return protocol + Optional.ofNullable(this.getUrl()).map(String::trim).orElse(null);
+        return protocolPrefix + Optional.ofNullable(this.getUrl()).map(String::trim).orElse(null);
     }
-    
+
     /**
      * Build request with protocol.
      *
@@ -459,7 +603,51 @@ public final class Upstream {
      * @return domain string
      */
     public String buildDomain(final String protocol) {
-        return protocol + Optional.ofNullable(this.getUrl()).map(String::trim).orElse(null);
+        return normalizeProtocol(protocol) + Optional.ofNullable(this.getUrl()).map(String::trim).orElse(null);
+    }
+
+    /**
+     * Build a selector-scoped domain key without request-time concatenation.
+     *
+     * <p>Only one immutable entry is retained per upstream. Sharing an upstream
+     * between selectors replaces that entry, and URL changes invalidate it.
+     * Weight, group and version do not change the domain key.
+     *
+     * @param selectorId the selector id
+     * @return the selector id and current request domain separated by a colon
+     */
+    public String buildSelectorKey(final String selectorId) {
+        SelectorKey cached = selectorKey;
+        String currentUrl = url;
+        String prefix = protocolPrefix;
+        if (Objects.nonNull(cached) && Objects.equals(cached.selectorId, selectorId)
+                && Objects.equals(cached.url, currentUrl) && Objects.equals(cached.prefix, prefix)) {
+            return cached.key;
+        }
+        String domain = prefix + (Objects.isNull(currentUrl) ? null : currentUrl.trim());
+        String baseKey = selectorId + COLON + domain;
+        String key = Objects.nonNull(instanceId) ? baseKey + INSTANCE_ID_DELIMITER + instanceId : baseKey;
+        SelectorKey updated = new SelectorKey(selectorId, currentUrl, prefix, key);
+        selectorKey = updated;
+        return updated.key;
+    }
+
+    /**
+     * Normalize a protocol value to a url prefix, so a bare scheme such as {@code http}
+     * cannot be concatenated directly with the upstream address.
+     *
+     * @param protocol protocol
+     * @return the normalized protocol, always ending with {@code ://}
+     */
+    private static String normalizeProtocol(final String protocol) {
+        if (StringUtils.isBlank(protocol)) {
+            return DEFAULT_PROTOCOL;
+        }
+        String scheme = StringUtils.stripEnd(StringUtils.stripEnd(protocol.trim(), "/"), ":");
+        if (scheme.isEmpty()) {
+            return DEFAULT_PROTOCOL;
+        }
+        return scheme + "://";
     }
     
     /**
@@ -471,6 +659,37 @@ public final class Upstream {
         return new Builder();
     }
 
+    /**
+     * Get the current immutable logical target identity.
+     *
+     * @return the logical target identity
+     */
+    public UpstreamIdentity identity() {
+        final String currentProtocol = protocol;
+        final String currentUrl = url;
+        final String currentGroup = group;
+        final String currentVersion = version;
+        UpstreamIdentity cached = identity;
+        if (Objects.nonNull(cached) && cached.matches(currentProtocol, currentUrl, currentGroup, currentVersion)) {
+            return cached;
+        }
+        // Derive the domain from the same protocol read, so protocol and prefix cannot be torn.
+        String domain = normalizeProtocol(currentProtocol) + Optional.ofNullable(currentUrl).map(String::trim).orElse(null);
+        UpstreamIdentity updated = new UpstreamIdentity(currentProtocol, currentUrl, currentGroup, currentVersion, domain)
+                .withInstanceId(instanceId);
+        identity = updated;
+        return updated;
+    }
+
+    /**
+     * Get the optional backing instance identifier (such as a Kubernetes Pod UID).
+     *
+     * @return instance identifier, or {@code null} when unspecified
+     */
+    public String getInstanceId() {
+        return instanceId;
+    }
+
     @Override
     public boolean equals(final Object o) {
         if (this == o) {
@@ -480,12 +699,12 @@ public final class Upstream {
             return false;
         }
         Upstream that = (Upstream) o;
-        return Objects.equals(url, that.url) && Objects.equals(protocol, that.protocol);
+        return identity().equals(that.identity());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(protocol, url, weight);
+        return identity().hashCode();
     }
 
     @Override
@@ -499,11 +718,33 @@ public final class Upstream {
                 + ", warmup=" + warmup
                 + ", group='" + group
                 + ", version='" + version
+                + ", instanceId='" + instanceId
                 + '}';
     }
     
     /**
-     * class builder.
+     * Immutable selector-scoped domain cache entry.
+     */
+    private static final class SelectorKey {
+
+        private final String selectorId;
+
+        private final String url;
+
+        private final String prefix;
+
+        private final String key;
+
+        private SelectorKey(final String selectorId, final String url, final String prefix, final String key) {
+            this.selectorId = selectorId;
+            this.url = url;
+            this.prefix = prefix;
+            this.key = key;
+        }
+    }
+
+    /**
+     * Class builder.
      */
     public static final class Builder {
 
@@ -548,9 +789,29 @@ public final class Upstream {
         private String version;
 
         /**
+         * instanceId.
+         */
+        private String instanceId;
+
+        /**
          * gray.
          */
         private Boolean gray = false;
+
+        /**
+         * health check enabled.
+         */
+        private boolean healthCheckEnabled = true;
+
+        /**
+         * draining.
+         */
+        private boolean draining;
+
+        /**
+         * ready.
+         */
+        private boolean ready = true;
 
         /**
          * no args constructor.
@@ -664,6 +925,50 @@ public final class Upstream {
          */
         public Builder gray(final Boolean gray) {
             this.gray = gray;
+            return this;
+        }
+
+        /**
+         * build healthCheckEnabled.
+         *
+         * @param healthCheckEnabled healthCheckEnabled
+         * @return this builder
+         */
+        public Builder healthCheckEnabled(final boolean healthCheckEnabled) {
+            this.healthCheckEnabled = healthCheckEnabled;
+            return this;
+        }
+
+        /**
+         * build draining.
+         *
+         * @param draining draining
+         * @return this builder
+         */
+        public Builder draining(final boolean draining) {
+            this.draining = draining;
+            return this;
+        }
+
+        /**
+         * build ready.
+         *
+         * @param ready ready
+         * @return this builder
+         */
+        public Builder ready(final boolean ready) {
+            this.ready = ready;
+            return this;
+        }
+
+        /**
+         * build instanceId.
+         *
+         * @param instanceId optional backing instance identifier
+         * @return this builder
+         */
+        public Builder instanceId(final String instanceId) {
+            this.instanceId = instanceId;
             return this;
         }
 

@@ -30,6 +30,8 @@ import org.apache.shenyu.admin.service.ScaleRuleService;
 import org.apache.shenyu.common.utils.ListUtil;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.List;
 import java.util.stream.Collectors;
@@ -109,7 +111,7 @@ public class ScaleRuleServiceImpl implements ScaleRuleService {
         final ScaleRuleDO scaleRuleDO = ScaleRuleDO.buildScaleRuleDO(scaleRuleDTO);
         int rows = scaleRuleMapper.insertSelective(scaleRuleDO);
         if (rows > 0) {
-            scaleRuleCache.addOrUpdateRuleToCache(ScaleRuleDO.buildScaleRuleDO(scaleRuleDTO));
+            runAfterCommit(() -> scaleRuleCache.addOrUpdateRuleToCache(scaleRuleDO));
         }
         return rows;
     }
@@ -123,9 +125,10 @@ public class ScaleRuleServiceImpl implements ScaleRuleService {
     @Override
     public int update(final ScaleRuleDTO scaleRuleDTO) {
         final ScaleRuleDO after = ScaleRuleDO.buildScaleRuleDO(scaleRuleDTO);
-        int rows = scaleRuleMapper.updateByPrimaryKey(after);
+        int rows = scaleRuleMapper.updateByPrimaryKeySelective(after);
         if (rows > 0) {
-            scaleRuleCache.addOrUpdateRuleToCache(ScaleRuleDO.buildScaleRuleDO(scaleRuleDTO));
+            final ScaleRuleDO persisted = scaleRuleMapper.selectByPrimaryKey(scaleRuleDTO.getId());
+            runAfterCommit(() -> scaleRuleCache.addOrUpdateRuleToCache(persisted));
         }
         return rows;
     }
@@ -140,8 +143,21 @@ public class ScaleRuleServiceImpl implements ScaleRuleService {
     public int delete(final List<String> ids) {
         int rows = scaleRuleMapper.delete(ids);
         if (rows > 0) {
-            scaleRuleCache.removeRulesFromCache(ids);
+            runAfterCommit(() -> scaleRuleCache.removeRulesByIdsFromCache(ids));
         }
         return rows;
+    }
+
+    private void runAfterCommit(final Runnable action) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            action.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                action.run();
+            }
+        });
     }
 }

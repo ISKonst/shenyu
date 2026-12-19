@@ -17,56 +17,66 @@
 
 package org.apache.shenyu.plugin.mqtt.handler;
 
+import com.google.gson.JsonSyntaxException;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.plugin.base.handler.PluginDataHandler;
-import org.apache.shenyu.protocol.mqtt.BootstrapServer;
 import org.apache.shenyu.protocol.mqtt.MqttBootstrapServer;
 import org.apache.shenyu.protocol.mqtt.MqttServerConfiguration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import java.net.InetAddress;
-import java.net.Socket;
+import java.util.Objects;
 
 /**
  * The type Mqtt plugin data handler.
  */
 public class MqttPluginDataHandler implements PluginDataHandler {
 
-    private final BootstrapServer server = new MqttBootstrapServer();
+    private static final Logger LOG = LoggerFactory.getLogger(MqttPluginDataHandler.class);
+
+    private final MqttBootstrapServer server = new MqttBootstrapServer();
+
+    private MqttServerConfiguration runningConfiguration;
 
     @Override
-    public void handlerPlugin(final PluginData pluginData) {
-        MqttServerConfiguration configuration = GsonUtils.getInstance().fromJson(pluginData.getConfig(), MqttServerConfiguration.class);
-        configuration.afterPropertiesSet();
-        if (pluginData.getEnabled()) {
-            server.init();
-            server.start();
-        } else {
-            if (isPortUsing(configuration.getPort())) {
-                server.shutdown();
-            }
+    public synchronized void handlerPlugin(final PluginData pluginData) {
+        // an unset enabled flag behaves like disabled, and a blank config parses to null:
+        // both are skipped instead of throwing (see the grpc handler's guards)
+        if (Objects.isNull(pluginData) || !Boolean.TRUE.equals(pluginData.getEnabled())) {
+            server.shutdown();
+            runningConfiguration = null;
+            return;
         }
+        MqttServerConfiguration configuration;
+        try {
+            configuration = GsonUtils.getInstance().fromJson(pluginData.getConfig(), MqttServerConfiguration.class);
+        } catch (JsonSyntaxException ex) {
+            // a syntactically invalid config cannot be applied; keep serving the previous
+            // one and tell the operator, instead of failing the sync (or the startup)
+            LOG.warn("mqtt plugin config is not valid JSON, keeping the previous configuration for plugin: {}", pluginNamed(), ex);
+            return;
+        }
+        if (Objects.isNull(configuration)) {
+            LOG.warn("mqtt plugin config is blank, keeping the previous configuration for plugin: {}", pluginNamed());
+            return;
+        }
+        if (configuration.hasSameRuntimeSettings(runningConfiguration) && server.isRunning()) {
+            return;
+        }
+        if (Objects.nonNull(runningConfiguration)) {
+            server.shutdown();
+            runningConfiguration = null;
+        }
+        configuration.afterPropertiesSet();
+        server.init();
+        server.start();
+        runningConfiguration = configuration;
     }
 
     @Override
     public String pluginNamed() {
         return PluginEnum.MQTT.getName();
-    }
-
-    /**
-     * Ture is use else false.
-     *
-     * @param port server port
-     * @return boolean
-     */
-    private boolean isPortUsing(final int port) {
-        boolean flag = false;
-        try (Socket socket = new Socket(InetAddress.getByName("127.0.0.1"), port)) {
-            flag = true;
-        } catch (Exception ignored) {
-
-        }
-        return flag;
     }
 }

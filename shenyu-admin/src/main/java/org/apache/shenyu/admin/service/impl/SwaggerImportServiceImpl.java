@@ -26,22 +26,28 @@ import io.swagger.v3.oas.models.Paths;
 import io.swagger.v3.oas.models.parameters.Parameter;
 import io.swagger.v3.parser.OpenAPIV3Parser;
 import okhttp3.Response;
+import okhttp3.Dns;
+import org.apache.commons.lang3.StringUtils;
+
 import org.apache.shenyu.admin.model.bean.UpstreamInstance;
+import org.apache.shenyu.admin.config.properties.SwaggerImportProperties;
 import org.apache.shenyu.admin.model.dto.SwaggerImportRequest;
 import org.apache.shenyu.admin.service.SwaggerImportService;
 import org.apache.shenyu.admin.service.manager.DocManager;
 import org.apache.shenyu.admin.service.register.ShenyuClientRegisterMcpServiceImpl;
 import org.apache.shenyu.admin.utils.HttpUtils;
 import org.apache.shenyu.admin.utils.UrlSecurityUtils;
-import org.apache.shenyu.client.mcp.common.dto.ShenyuMcpRequestConfig;
-import org.apache.shenyu.client.mcp.common.dto.ShenyuMcpTool;
-import org.apache.shenyu.client.mcp.generator.McpToolsRegisterDTOGenerator;
+import org.apache.shenyu.register.mcp.common.dto.ShenyuMcpRequestConfig;
+import org.apache.shenyu.register.mcp.common.dto.ShenyuMcpTool;
+import org.apache.shenyu.register.mcp.generator.McpToolsRegisterDTOGenerator;
 import org.apache.shenyu.common.enums.RpcTypeEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.register.common.dto.McpToolsRegisterDTO;
 import org.apache.shenyu.register.common.dto.MetaDataRegisterDTO;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import javax.annotation.Resource;
@@ -57,6 +63,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Collectors;
 
+import static org.apache.shenyu.common.constant.Constants.SYS_DEFAULT_NAMESPACE_ID;
+
 /**
  * Implementation of the {@link org.apache.shenyu.admin.service.SwaggerImportService}.
  */
@@ -66,15 +74,26 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
     private static final Logger LOG = LoggerFactory.getLogger(SwaggerImportServiceImpl.class);
 
     private final DocManager docManager;
-    
+
     private final HttpUtils httpUtils;
+
+    private final SwaggerImportProperties swaggerImportProperties;
+
+    @Value("${shenyu.swagger.max-body-size:10485760}")
+    private long maxSwaggerBodySize;
 
     @Resource
     private ShenyuClientRegisterMcpServiceImpl shenyuClientRegisterMcpService;
 
     public SwaggerImportServiceImpl(final DocManager docManager, final HttpUtils httpUtils) {
+        this(docManager, httpUtils, new SwaggerImportProperties());
+    }
+
+    @Autowired
+    public SwaggerImportServiceImpl(final DocManager docManager, final HttpUtils httpUtils, final SwaggerImportProperties swaggerImportProperties) {
         this.docManager = docManager;
         this.httpUtils = httpUtils;
+        this.swaggerImportProperties = swaggerImportProperties;
     }
     
     @Override
@@ -83,10 +102,10 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
         
         try {
             // 1. Validate URL
-            validateSwaggerUrl(request.getSwaggerUrl());
+            Dns validatedDns = validateSwaggerUrl(request.getSwaggerUrl());
             
             // 2. Get swagger document
-            String swaggerJson = fetchSwaggerDoc(request.getSwaggerUrl());
+            String swaggerJson = fetchSwaggerDoc(request.getSwaggerUrl(), validatedDns);
             
             // 3. Validate Swagger content and version
             validateSwaggerContent(swaggerJson);
@@ -102,6 +121,10 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
             
             return "Import successful, supports Swagger 2.0 and OpenAPI 3.0 formats";
             
+        } catch (IllegalArgumentException e) {
+            // Keep bad user input unwrapped so the controller can return HTTP 400.
+            LOG.error("Failed to import swagger document: {}", request.getProjectName(), e);
+            throw e;
         } catch (Exception e) {
             LOG.error("Failed to import swagger document: {}", request.getProjectName(), e);
             throw new RuntimeException("Import failed: " + e.getMessage(), e);
@@ -113,17 +136,22 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
         LOG.info("Start importing Mcp config: {}", request);
 
         try {
-            validateSwaggerUrl(request.getSwaggerUrl());
+            Dns validatedDns = validateSwaggerUrl(request.getSwaggerUrl());
 
-            String swaggerJson = fetchSwaggerDoc(request.getSwaggerUrl());
+            String swaggerJson = fetchSwaggerDoc(request.getSwaggerUrl(), validatedDns);
 
-            List<McpToolsRegisterDTO> mcpToolsRegisterDTOList = buildMcpToolRegisterDTO(swaggerJson, request.getNamespaceId());
+            String namespaceId = StringUtils.defaultIfEmpty(request.getNamespaceId(), SYS_DEFAULT_NAMESPACE_ID);
+            List<McpToolsRegisterDTO> mcpToolsRegisterDTOList = buildMcpToolRegisterDTO(swaggerJson, namespaceId);
 
             mcpToolsRegisterDTOList.forEach(mcpToolsRegisterDTO -> {
                 shenyuClientRegisterMcpService.registerMcpTools(mcpToolsRegisterDTO);
             });
 
             return "Import mcp server config successful, supports Swagger 2.0 and OpenAPI 3.0 formats";
+        } catch (IllegalArgumentException e) {
+            // Keep bad user input unwrapped so the controller can return HTTP 400.
+            LOG.error("Failed to import mcp config: {}", request.getProjectName(), e);
+            throw e;
         } catch (IOException e) {
             LOG.error("Failed to import mcp config: {}", request.getProjectName(), e);
             throw new RuntimeException("Import mcp server config failed: " + e.getMessage(), e);
@@ -167,7 +195,6 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
                     .orElse("default");
 
             List<Map<String, ShenyuMcpTool>> maps = result.computeIfAbsent(mainPath, k -> new ArrayList<>());
-            Map<String, ShenyuMcpTool> toolMap = new HashMap<>();
 
             Map<PathItem.HttpMethod, Operation> operationsMap = pathItem.readOperationsMap();
             for (Map.Entry<PathItem.HttpMethod, Operation> opEntry : operationsMap.entrySet()) {
@@ -184,9 +211,11 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
                 PathItem.HttpMethod httpMethod = opEntry.getKey();
                 tool.setMethod(httpMethod.name().toLowerCase());
 
+                // one entry per operation: a shared path-keyed map would keep only the last HTTP method
+                Map<String, ShenyuMcpTool> toolMap = new HashMap<>();
                 toolMap.put(fullPath, tool);
+                maps.add(toolMap);
             }
-            maps.add(toolMap);
         }
         return result;
     }
@@ -194,6 +223,10 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
     private MetaDataRegisterDTO buildMetaDataRegisterDTO(final OpenAPI openapi, final String selectorName,
                                                          final ShenyuMcpTool shenyuMcpTool, final String contentPath,
                                                          final String namespaceId) {
+        if (Objects.isNull(openapi.getServers()) || openapi.getServers().isEmpty()) {
+            throw new IllegalArgumentException("OpenAPI document is missing the top-level 'servers' field, which is required for MCP import. "
+                + "Please add a servers section, e.g.: servers: [{ url: 'http://localhost:8080' }]");
+        }
         String urlString = openapi.getServers().get(0).getUrl();
         URL url;
         try {
@@ -205,10 +238,12 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
         String host = url.getHost();
         int port = url.getPort();
         Operation operation = shenyuMcpTool.getOperation();
-        String parameterTypes = operation.getParameters()
-                .stream()
-                .map(Parameter::getIn)
-                .collect(Collectors.joining(","));
+        String parameterTypes = Objects.isNull(operation.getParameters())
+                ? ""
+                : operation.getParameters()
+                        .stream()
+                        .map(Parameter::getIn)
+                        .collect(Collectors.joining(","));
 
         return MetaDataRegisterDTO.builder()
                 .appName(openapi.getInfo().getTitle())
@@ -229,9 +264,8 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
     @Override
     public boolean testConnection(final String swaggerUrl) {
         try {
-            validateSwaggerUrl(swaggerUrl);
-            try (Response response = httpUtils.requestForResponse(swaggerUrl, 
-                    Collections.emptyMap(), Collections.emptyMap(), HttpUtils.HTTPMethod.GET)) {
+            Dns validatedDns = validateSwaggerUrl(swaggerUrl);
+            try (Response response = httpUtils.requestForValidatedResponse(swaggerUrl, validatedDns)) {
                 return response.code() == 200;
             }
         } catch (Exception e) {
@@ -240,23 +274,23 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
         }
     }
     
-    private void validateSwaggerUrl(final String swaggerUrl) {
-        // Use UrlSecurityUtils for SSRF protection
-        UrlSecurityUtils.validateUrlForSSRF(swaggerUrl);
+    private Dns validateSwaggerUrl(final String swaggerUrl) {
+        return UrlSecurityUtils.validatedDns(swaggerUrl, swaggerImportProperties, Dns.SYSTEM);
     }
     
-    private String fetchSwaggerDoc(final String swaggerUrl) throws IOException {
-        try (Response response = httpUtils.requestForResponse(swaggerUrl,
-                Collections.emptyMap(), Collections.emptyMap(), HttpUtils.HTTPMethod.GET)) {
+    private String fetchSwaggerDoc(final String swaggerUrl, final Dns validatedDns) throws IOException {
+        try (Response response = httpUtils.requestForValidatedResponse(swaggerUrl, validatedDns)) {
             
             if (response.code() != 200) {
                 throw new RuntimeException("Failed to get Swagger document, HTTP status code: " + response.code());
             }
-            
-            return response.body().string();
+
+            return HttpUtils.readLimitedResponseBody(response.body(), maxSwaggerBodySize);
         }
     }
-    
+
+
+
     private void validateSwaggerContent(final String swaggerJson) {
         try {
             JsonObject docRoot = GsonUtils.getInstance().fromJson(swaggerJson, JsonObject.class);
@@ -278,11 +312,12 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
     
     private UpstreamInstance createVirtualInstance(final SwaggerImportRequest request) {
         UpstreamInstance instance = new UpstreamInstance();
-        instance.setContextPath(request.getProjectName());
+        instance.setContextPath(normalizeContextPath(request.getProjectName()));
         
         // Try to parse IP and port from URL
         try {
             URL url = new URL(request.getSwaggerUrl());
+            instance.setScheme(url.getProtocol());
             instance.setIp(url.getHost());
             instance.setPort(url.getPort() == -1 ? (url.getProtocol().equals("https") ? 443 : 80) : url.getPort());
         } catch (Exception e) {
@@ -291,5 +326,17 @@ public class SwaggerImportServiceImpl implements SwaggerImportService {
         }
         
         return instance;
+    }
+
+    /**
+     * The project name is used as the context path of the virtual upstream instance, so it must
+     * start with a slash. Downstream registration derives the application name from the context
+     * path by removing the leading slash; a missing slash drops the first character instead.
+     */
+    private static String normalizeContextPath(final String projectName) {
+        if (Objects.isNull(projectName) || projectName.startsWith("/")) {
+            return projectName;
+        }
+        return "/" + projectName;
     }
 } 

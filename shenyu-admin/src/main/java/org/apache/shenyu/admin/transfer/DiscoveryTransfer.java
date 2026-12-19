@@ -17,6 +17,7 @@
 
 package org.apache.shenyu.admin.transfer;
 
+import com.google.gson.JsonElement;
 import org.apache.shenyu.admin.model.dto.DiscoveryDTO;
 import org.apache.shenyu.admin.model.dto.DiscoveryHandlerDTO;
 import org.apache.shenyu.admin.model.dto.DiscoveryRelDTO;
@@ -78,7 +79,19 @@ public enum DiscoveryTransfer {
     public CommonUpstream mapToCommonUpstream(DiscoveryUpstreamData discoveryUpstreamData) {
         return Optional.ofNullable(discoveryUpstreamData).map(data -> {
             String url = data.getUrl();
-            return new CommonUpstream(data.getProtocol(), url.split(":")[0], url, false, data.getDateCreated().getTime());
+            CommonUpstream commonUpstream = new CommonUpstream(data.getProtocol(), url.split(":")[0], url, false,
+                    data.getDateCreated().getTime());
+            // Other properties, such as labels, may contain nested JSON objects.
+            boolean healthCheckEnabled = Optional.ofNullable(data.getProps())
+                    .map(props -> GsonUtils.getInstance().fromJson(props, JsonElement.class))
+                    .filter(props -> !props.isJsonNull())
+                    .map(JsonElement::getAsJsonObject)
+                    .map(props -> props.get("healthCheckEnabled"))
+                    .filter(value -> !value.isJsonNull())
+                    .map(value -> Boolean.parseBoolean(value.getAsString()))
+                    .orElse(true);
+            commonUpstream.setHealthCheckEnabled(healthCheckEnabled);
+            return commonUpstream;
         }).orElse(null);
     }
 
@@ -103,7 +116,6 @@ public enum DiscoveryTransfer {
         }).orElse(null);
     }
 
-
     public DiscoveryRelVO mapToVo(DiscoveryRelDO discoveryRelDO) {
         return Optional.ofNullable(discoveryRelDO).map(data -> {
             DiscoveryRelVO discoveryRelVO = new DiscoveryRelVO();
@@ -115,7 +127,6 @@ public enum DiscoveryTransfer {
             return discoveryRelVO;
         }).orElse(null);
     }
-
 
     public DiscoveryRelDO mapToDO(DiscoveryRelDTO discoveryRelDTO) {
         return Optional.ofNullable(discoveryRelDTO).map(data -> {
@@ -154,6 +165,7 @@ public enum DiscoveryTransfer {
             discoveryDTO.setServerList(data.getServerList());
             discoveryDTO.setPluginName(data.getPluginName());
             discoveryDTO.setProps(data.getProps());
+            discoveryDTO.setNamespaceId(data.getNamespaceId());
             return discoveryDTO;
         }).orElse(null);
     }
@@ -180,6 +192,7 @@ public enum DiscoveryTransfer {
         return Optional.ofNullable(discoveryUpstreamDO).map(data -> {
             DiscoveryUpstreamData discoveryUpstreamData = new DiscoveryUpstreamData();
             discoveryUpstreamData.setId(data.getId());
+            discoveryUpstreamData.setNamespaceId(data.getNamespaceId());
             discoveryUpstreamData.setProtocol(data.getProtocol());
             discoveryUpstreamData.setUrl(data.getUpstreamUrl());
             discoveryUpstreamData.setStatus(data.getUpstreamStatus());
@@ -335,13 +348,38 @@ public enum DiscoveryTransfer {
             return discoveryUpstreamDTO;
         }).orElse(null);
     }
-    
+
     /**
      * mapToDiscoveryUpstreamData.
+     *
      * @param commonUpstream commonUpstream
      * @return DiscoveryUpstreamData
      */
     public DiscoveryUpstreamData mapToDiscoveryUpstreamData(CommonUpstream commonUpstream) {
-        return mapToData(CommonUpstreamUtils.buildDefaultDiscoveryUpstreamDTO(commonUpstream.getUpstreamUrl().split(":")[0], Integer.valueOf(commonUpstream.getUpstreamUrl().split(":")[1]), commonUpstream.getProtocol(),commonUpstream.getNamespaceId()));
+        String upstreamUrl = commonUpstream.getUpstreamUrl();
+        String[] parts = Optional.ofNullable(upstreamUrl)
+                .map(url -> url.split(":", 2))
+                .orElseThrow(() -> new IllegalArgumentException("Upstream URL must not be null"));
+        if (parts.length < 2) {
+            throw new IllegalArgumentException("Invalid upstream URL, expected 'host:port' format but was: " + upstreamUrl);
+        }
+        String host = parts[0];
+        int port;
+        try {
+            port = Integer.parseInt(parts[1]);
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("Invalid port in upstream URL: " + upstreamUrl, ex);
+        }
+        DiscoveryUpstreamDTO discoveryUpstreamDTO = CommonUpstreamUtils.buildDefaultDiscoveryUpstreamDTO(
+                host,
+                port,
+                commonUpstream.getProtocol(),
+                commonUpstream.getNamespaceId());
+        Properties properties = Optional.ofNullable(discoveryUpstreamDTO.getProps())
+                .map(props -> GsonUtils.getInstance().fromJson(props, Properties.class))
+                .orElse(new Properties());
+        properties.setProperty("healthCheckEnabled", String.valueOf(commonUpstream.isHealthCheckEnabled()));
+        discoveryUpstreamDTO.setProps(GsonUtils.getInstance().toJson(properties));
+        return mapToData(discoveryUpstreamDTO);
     }
 }

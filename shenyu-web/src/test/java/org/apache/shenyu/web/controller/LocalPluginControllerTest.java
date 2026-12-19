@@ -19,30 +19,27 @@ package org.apache.shenyu.web.controller;
 
 import com.google.common.collect.Lists;
 import com.google.common.reflect.TypeToken;
-import org.apache.shenyu.common.config.ShenyuConfig;
 import org.apache.shenyu.common.config.ShenyuConfig.RuleMatchCache;
 import org.apache.shenyu.common.config.ShenyuConfig.SelectorMatchCache;
 import org.apache.shenyu.common.dto.ConditionData;
+import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
-import org.apache.shenyu.common.dto.convert.selector.DivideUpstream;
 import org.apache.shenyu.common.dto.convert.rule.impl.DivideRuleHandle;
+import org.apache.shenyu.common.dto.convert.selector.DivideUpstream;
 import org.apache.shenyu.common.enums.LoadBalanceEnum;
 import org.apache.shenyu.common.enums.OperatorEnum;
 import org.apache.shenyu.common.enums.ParamTypeEnum;
 import org.apache.shenyu.common.enums.PluginEnum;
-import org.apache.shenyu.common.enums.TrieCacheTypeEnum;
-import org.apache.shenyu.common.enums.TrieMatchModeEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.common.utils.JsonUtils;
-import org.apache.shenyu.plugin.api.utils.SpringBeanUtils;
 import org.apache.shenyu.plugin.base.cache.BaseDataCache;
 import org.apache.shenyu.plugin.base.cache.CommonDiscoveryUpstreamDataSubscriber;
 import org.apache.shenyu.plugin.base.cache.CommonPluginDataSubscriber;
 import org.apache.shenyu.plugin.base.handler.DiscoveryUpstreamDataHandler;
 import org.apache.shenyu.plugin.base.handler.PluginDataHandler;
-import org.apache.shenyu.plugin.base.trie.ShenyuTrie;
 import org.apache.shenyu.sync.data.api.DiscoveryUpstreamDataSubscriber;
 import org.apache.shenyu.sync.data.api.PluginDataSubscriber;
 import org.apache.shenyu.web.controller.LocalPluginController.SelectorRuleData;
@@ -50,12 +47,13 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
+import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -65,6 +63,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -74,7 +73,6 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 
@@ -84,6 +82,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
 public final class LocalPluginControllerTest {
+
+    private static final long UPSTREAM_TIMESTAMP = 1_700_000_000_000L;
 
     private PluginDataSubscriber subscriber;
 
@@ -96,7 +96,6 @@ public final class LocalPluginControllerTest {
 
     @BeforeEach
     public void setup() {
-        this.mockShenyuTrieConfig();
         ArrayList<PluginDataHandler> pluginDataHandlerList = Lists.newArrayList();
         ArrayList<DiscoveryUpstreamDataHandler> discoveryUpstreamDataHandlers = Lists.newArrayList();
         subscriber = new CommonPluginDataSubscriber(pluginDataHandlerList, eventPublisher, new SelectorMatchCache(), new RuleMatchCache());
@@ -246,7 +245,7 @@ public final class LocalPluginControllerTest {
                         .param("id", testSelectorId))
                 .andExpect(status().isOk())
                 .andReturn();
-        assertThat(baseDataCache.obtainSelectorData(selectorPluginName)).isEmpty();
+        assertThat(baseDataCache.obtainSelectorData(selectorPluginName)).isNull();
     }
 
     @Test
@@ -343,6 +342,48 @@ public final class LocalPluginControllerTest {
     }
 
     @Test
+    public void testSaveSelectorReportsAnUpstreamWithoutTimestampAtTheCurrentTime() throws Exception {
+        DiscoveryUpstreamDataSubscriber discoveryUpstreamDataSubscriber = mock(DiscoveryUpstreamDataSubscriber.class);
+        long before = System.currentTimeMillis();
+
+        saveSelectorWithUpstream(discoveryUpstreamDataSubscriber, DivideUpstream.builder().upstreamUrl("127.0.0.1:8089").weight(50).build());
+
+        DiscoveryUpstreamData upstreamData = reportedUpstream(discoveryUpstreamDataSubscriber);
+        assertThat(upstreamData.getDateCreated().getTime()).isBetween(before, System.currentTimeMillis());
+        assertThat(upstreamData.getDateUpdated().getTime()).isBetween(before, System.currentTimeMillis());
+    }
+
+    @Test
+    public void testSaveSelectorReportsAnUpstreamWithItsOwnTimestamp() throws Exception {
+        DiscoveryUpstreamDataSubscriber discoveryUpstreamDataSubscriber = mock(DiscoveryUpstreamDataSubscriber.class);
+
+        saveSelectorWithUpstream(discoveryUpstreamDataSubscriber,
+                DivideUpstream.builder().upstreamUrl("127.0.0.1:8089").weight(50).timestamp(UPSTREAM_TIMESTAMP).build());
+
+        DiscoveryUpstreamData upstreamData = reportedUpstream(discoveryUpstreamDataSubscriber);
+        assertThat(upstreamData.getDateCreated()).isEqualTo(new Timestamp(UPSTREAM_TIMESTAMP));
+        assertThat(upstreamData.getDateUpdated()).isEqualTo(new Timestamp(UPSTREAM_TIMESTAMP));
+    }
+
+    private void saveSelectorWithUpstream(final DiscoveryUpstreamDataSubscriber discoveryUpstreamDataSubscriber,
+                                          final DivideUpstream upstream) throws Exception {
+        SelectorData selectorData = new SelectorData();
+        selectorData.setPluginName("testSaveSelectorUpstreamTime");
+        selectorData.setHandle(GsonUtils.getInstance().toJson(Collections.singletonList(upstream)));
+        MockMvcBuilders.standaloneSetup(new LocalPluginController(subscriber, discoveryUpstreamDataSubscriber)).build()
+                .perform(MockMvcRequestBuilders.post("/shenyu/plugin/selector/saveOrUpdate")
+                        .content(GsonUtils.getGson().toJson(selectorData))
+                        .contentType(MediaType.APPLICATION_JSON))
+                .andExpect(status().isOk());
+    }
+
+    private DiscoveryUpstreamData reportedUpstream(final DiscoveryUpstreamDataSubscriber discoveryUpstreamDataSubscriber) {
+        ArgumentCaptor<DiscoverySyncData> captor = ArgumentCaptor.forClass(DiscoverySyncData.class);
+        Mockito.verify(discoveryUpstreamDataSubscriber).onSubscribe(captor.capture());
+        return captor.getValue().getUpstreamDataList().get(0);
+    }
+
+    @Test
     public void testSelectorAndRule() throws Exception {
         final String testPluginName = "testPluginName";
         final SelectorRuleData selectorRuleData = new SelectorRuleData();
@@ -398,7 +439,7 @@ public final class LocalPluginControllerTest {
                 .andReturn();
 
         final List<RuleData> selectorId = baseDataCache.obtainRuleData(testSelectorId);
-        Assertions.assertTrue(selectorId.isEmpty());
+        Assertions.assertNull(selectorId);
     }
 
     @Test
@@ -495,14 +536,6 @@ public final class LocalPluginControllerTest {
         buildDefaultRuleData.setAccessible(true);
         LocalPluginController localPluginController = mock(LocalPluginController.class);
 
-        buildDefaultRuleData.invoke(localPluginController, RuleData.builder().sort(1).enabled(true).loged(true).build());
-    }
-
-    private void mockShenyuTrieConfig() {
-        ConfigurableApplicationContext context = mock(ConfigurableApplicationContext.class);
-        when(context.getBean(ShenyuConfig.class)).thenReturn(new ShenyuConfig());
-        when(context.getBean(TrieCacheTypeEnum.RULE.getTrieType())).thenReturn(new ShenyuTrie(100L, TrieMatchModeEnum.ANT_PATH_MATCH.getMatchMode()));
-        when(context.getBean(TrieCacheTypeEnum.SELECTOR.getTrieType())).thenReturn(new ShenyuTrie(100L, TrieMatchModeEnum.ANT_PATH_MATCH.getMatchMode()));
-        SpringBeanUtils.getInstance().setApplicationContext(context);
+        buildDefaultRuleData.invoke(localPluginController, RuleData.builder().sort(1).enabled(true).logged(true).build());
     }
 }

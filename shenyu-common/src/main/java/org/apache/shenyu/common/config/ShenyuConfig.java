@@ -20,11 +20,13 @@ package org.apache.shenyu.common.config;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.common.concurrent.MemoryLimitCalculator;
 import org.apache.shenyu.common.constant.Constants;
-import org.apache.shenyu.common.enums.TrieMatchModeEnum;
 
+import java.net.URI;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -49,6 +51,8 @@ public class ShenyuConfig {
     
     private ExtPlugin extPlugin = new ExtPlugin();
     
+    private final HttpRequestBudget httpRequestBudget = new HttpRequestBudget();
+
     private Scheduler scheduler = new Scheduler();
     
     private UpstreamCheck upstreamCheck = new UpstreamCheck();
@@ -65,6 +69,10 @@ public class ShenyuConfig {
     
     private MetricsConfig metrics = new MetricsConfig();
 
+    private TracingConfig tracing = new TracingConfig();
+
+    private boolean matchSortFirst;
+
     private SelectorMatchCache selectorMatchCache = new SelectorMatchCache();
     
     private RuleMatchCache ruleMatchCache = new RuleMatchCache();
@@ -74,6 +82,24 @@ public class ShenyuConfig {
     private AlertConfig alert = new AlertConfig();
 
     private String namespace = Constants.SYS_DEFAULT_NAMESPACE_ID;
+
+    /**
+     * Whether selector and rule matching compares configured sort before specificity.
+     *
+     * @return true when lower sort takes priority over specificity
+     */
+    public boolean isMatchSortFirst() {
+        return matchSortFirst;
+    }
+
+    /**
+     * Configure whether selector and rule matching compares sort before specificity.
+     *
+     * @param matchSortFirst whether to enable sort-first matching
+     */
+    public void setMatchSortFirst(final boolean matchSortFirst) {
+        this.matchSortFirst = matchSortFirst;
+    }
 
     /**
      * shenyu bootstrap namespace.
@@ -91,6 +117,14 @@ public class ShenyuConfig {
      */
     public void setNamespace(final String namespace) {
         this.namespace = namespace;
+    }
+
+    /**
+     * Get the ordinary HTTP paths and admission budget for this gateway.
+     * @return local bootstrap policy
+     */
+    public HttpRequestBudget getHttpRequestBudget() {
+        return httpRequestBudget;
     }
 
     /**
@@ -145,6 +179,24 @@ public class ShenyuConfig {
      */
     public void setMetrics(final MetricsConfig metrics) {
         this.metrics = metrics;
+    }
+
+    /**
+     * Gets tracing.
+     *
+     * @return the tracing
+     */
+    public TracingConfig getTracing() {
+        return tracing;
+    }
+
+    /**
+     * Sets tracing.
+     *
+     * @param tracing the tracing
+     */
+    public void setTracing(final TracingConfig tracing) {
+        this.tracing = tracing;
     }
     
     /**
@@ -609,16 +661,11 @@ public class ShenyuConfig {
     public static class SelectorMatchCache {
         
         /**
-         * the match cache, L1 cache.
+         * the selector match cache.
          */
         private MatchCacheConfig cache = new MatchCacheConfig();
         
         /**
-         * the trie cache, L2 cache.
-         */
-        private ShenyuTrieConfig trie = new ShenyuTrieConfig();
-        
-/**
          * get selector cache config.
          *
          * @return {@linkplain MatchCacheConfig}
@@ -634,38 +681,15 @@ public class ShenyuConfig {
          */
         public void setCache(final MatchCacheConfig cache) {
             this.cache = cache;
-        }
-        
-        /**
-         * get rule cache Config.
-         *
-         * @return rule cache config
-         */
-        public ShenyuTrieConfig getTrie() {
-            return trie;
-        }
-        
-        /**
-         * set rule cache config.
-         *
-         * @param trie rule cache
-         */
-        public void setTrie(final ShenyuTrieConfig trie) {
-            this.trie = trie;
         }
     }
     
     public static class RuleMatchCache {
         
         /**
-         * the match cache, L1 cache.
+         * the rule match cache.
          */
         private MatchCacheConfig cache = new MatchCacheConfig();
-        
-        /**
-         * the trie cache, L2 cache.
-         */
-        private ShenyuTrieConfig trie = new ShenyuTrieConfig();
         
         /**
          * get selector cache config.
@@ -683,24 +707,6 @@ public class ShenyuConfig {
          */
         public void setCache(final MatchCacheConfig cache) {
             this.cache = cache;
-        }
-        
-        /**
-         * get rule cache Config.
-         *
-         * @return rule cache config
-         */
-        public ShenyuTrieConfig getTrie() {
-            return trie;
-        }
-        
-        /**
-         * set rule cache config.
-         *
-         * @param trie rule cache
-         */
-        public void setTrie(final ShenyuTrieConfig trie) {
-            this.trie = trie;
         }
     }
     
@@ -715,6 +721,32 @@ public class ShenyuConfig {
         
         private long maximumSize = 10000L;
         
+        /**
+         * Match result lifetime in milliseconds. Shorter values reduce stale reuse but increase matching work.
+         */
+        private long ttl = 60000L;
+
+        /**
+         * Get the match result lifetime.
+         *
+         * @return lifetime in milliseconds
+         */
+        public long getTtl() {
+            return ttl;
+        }
+
+        /**
+         * Set the match result lifetime.
+         *
+         * @param ttl positive lifetime in milliseconds
+         */
+        public void setTtl(final long ttl) {
+            if (ttl <= 0) {
+                throw new IllegalArgumentException("Match cache ttl must be positive");
+            }
+            this.ttl = ttl;
+        }
+
         /**
          * get rule cache enabled.
          *
@@ -1711,9 +1743,10 @@ public class ShenyuConfig {
         private Integer corePoolSize = 200;
 
         /**
-         * the maximum number of threads to allow in the thread pool.
+         * The maximum number of threads to allow in the thread pool.
+         * Defaults to corePoolSize so the eager queue cannot create unbounded workers.
          */
-        private Integer maximumPoolSize = Integer.MAX_VALUE;
+        private Integer maximumPoolSize;
 
         /**
          * when the number of threads is greater than the core,
@@ -1800,7 +1833,7 @@ public class ShenyuConfig {
          * @return the shared thread pool name prefix
          */
         public Integer getMaximumPoolSize() {
-            return maximumPoolSize;
+            return Objects.isNull(maximumPoolSize) ? corePoolSize : maximumPoolSize;
         }
     
         /**
@@ -1992,69 +2025,230 @@ public class ShenyuConfig {
     }
 
     /**
-     * shenyu trie config.
+     * The tracing config.
      */
-    public static class ShenyuTrieConfig {
-        
-        private Boolean enabled = Boolean.FALSE;
-        
-        private Long cacheSize = 512L;
+    public static class TracingConfig {
+
+        private boolean enabled;
+
+        private String serviceName = "shenyu-gateway";
+
+        private boolean createSpan = true;
+
+        private String sampler = "parent_based";
+
+        private double sampleRatio = 0.1D;
+
+        private Properties resourceAttributes;
+
+        private OtlpConfig otlp = new OtlpConfig();
 
         /**
-         * match mode.
-         * @see TrieMatchModeEnum
+         * Gets enabled.
+         *
+         * @return the enabled
          */
-        private String matchMode = TrieMatchModeEnum.ANT_PATH_MATCH.getMatchMode();
-    
-        /**
-         * get match enabled.
-         * @return Boolean
-         */
-        public Boolean getEnabled() {
+        public boolean getEnabled() {
             return enabled;
         }
-    
+
         /**
-         * set match enabled.
-         * @param enabled enabled
+         * Sets enabled.
+         *
+         * @param enabled the enabled
          */
-        public void setEnabled(final Boolean enabled) {
+        public void setEnabled(final boolean enabled) {
             this.enabled = enabled;
         }
-    
+
         /**
-         * get cache size.
-         * @return cache size
+         * Gets service name.
+         *
+         * @return the service name
          */
-        public Long getCacheSize() {
-            return cacheSize;
+        public String getServiceName() {
+            return serviceName;
         }
 
         /**
-         * set cache size.
-         * @param cacheSize cache size
+         * Sets service name.
+         *
+         * @param serviceName the service name
          */
-        public void setCacheSize(final Long cacheSize) {
-            this.cacheSize = cacheSize;
-        }
-    
-        /**
-         * get match mode.
-         * @return match mode
-         */
-        public String getMatchMode() {
-            return matchMode;
+        public void setServiceName(final String serviceName) {
+            this.serviceName = serviceName;
         }
 
         /**
-         * set match mode.
-         * @param matchMode match mode
+         * Gets create span.
+         *
+         * @return true while the gateway creates a span of its own
          */
-        public void setMatchMode(final String matchMode) {
-            this.matchMode = matchMode;
+        public boolean getCreateSpan() {
+            return createSpan;
+        }
+
+        /**
+         * Sets create span, it is disabled for a deployment which instruments the gateway already,
+         * for example with a java agent, so that the request is only propagated.
+         *
+         * @param createSpan the create span
+         */
+        public void setCreateSpan(final boolean createSpan) {
+            this.createSpan = createSpan;
+        }
+
+        /**
+         * Gets sampler.
+         *
+         * @return the sampler, one of parent_based, always_on, always_off and ratio, where
+         *         parent_based continues the decision of the client, always_on and always_off decide
+         *         about every request, and ratio continues the decision of the client while it
+         *         samples a request which carries no parent context with the given ratio
+         */
+        public String getSampler() {
+            return sampler;
+        }
+
+        /**
+         * Sets sampler, one of parent_based, always_on, always_off and ratio. The parent based
+         * sampler, which is the default, continues the decision of the client and samples a request
+         * which does not carry a decision, always_on and always_off decide about every request,
+         * including the request of a client which has decided already, and the ratio sampler
+         * continues the decision of the client as well, while it samples a request which carries no
+         * parent context with the given ratio.
+         *
+         * @param sampler the sampler
+         */
+        public void setSampler(final String sampler) {
+            this.sampler = sampler;
+        }
+
+        /**
+         * Gets sample ratio.
+         *
+         * @return the sample ratio, which is only used by the ratio sampler, and only for the
+         *         requests which carry no parent context
+         */
+        public double getSampleRatio() {
+            return sampleRatio;
+        }
+
+        /**
+         * Sets sample ratio, which is only used by the ratio sampler, and only for the requests
+         * which carry no parent context, because a request which carries a valid trace context
+         * keeps the sampling decision of the client.
+         *
+         * @param sampleRatio the sample ratio
+         */
+        public void setSampleRatio(final double sampleRatio) {
+            this.sampleRatio = sampleRatio;
+        }
+
+        /**
+         * Gets resource attributes.
+         *
+         * @return the resource attributes
+         */
+        public Properties getResourceAttributes() {
+            return resourceAttributes;
+        }
+
+        /**
+         * Sets resource attributes.
+         *
+         * @param resourceAttributes the resource attributes
+         */
+        public void setResourceAttributes(final Properties resourceAttributes) {
+            this.resourceAttributes = resourceAttributes;
+        }
+
+        /**
+         * Gets the otlp exporter config.
+         *
+         * @return the otlp config
+         */
+        public OtlpConfig getOtlp() {
+            return otlp;
+        }
+
+        /**
+         * Sets the otlp exporter config.
+         *
+         * @param otlp the otlp config
+         */
+        public void setOtlp(final OtlpConfig otlp) {
+            this.otlp = otlp;
+        }
+
+        /**
+         * The otlp exporter config of the tracing plugin.
+         */
+        public static class OtlpConfig {
+
+            private String endpoint;
+
+            private Duration timeout = Duration.ofSeconds(10);
+
+            private Properties headers;
+
+            /**
+             * Gets endpoint.
+             *
+             * @return the endpoint, empty while the spans are not exported
+             */
+            public String getEndpoint() {
+                return endpoint;
+            }
+
+            /**
+             * Sets endpoint, the traces endpoint of the collector, for example
+             * http://127.0.0.1:4318/v1/traces.
+             *
+             * @param endpoint the endpoint
+             */
+            public void setEndpoint(final String endpoint) {
+                this.endpoint = endpoint;
+            }
+
+            /**
+             * Gets timeout.
+             *
+             * @return the timeout
+             */
+            public Duration getTimeout() {
+                return timeout;
+            }
+
+            /**
+             * Sets timeout.
+             *
+             * @param timeout the timeout
+             */
+            public void setTimeout(final Duration timeout) {
+                this.timeout = timeout;
+            }
+
+            /**
+             * Gets headers.
+             *
+             * @return the headers of the export request
+             */
+            public Properties getHeaders() {
+                return headers;
+            }
+
+            /**
+             * Sets headers of the export request, for example an authorization header.
+             *
+             * @param headers the headers
+             */
+            public void setHeaders(final Properties headers) {
+                this.headers = headers;
+            }
         }
     }
-    
+
     public static class SpringCloudCacheConfig {
         private Boolean enabled = Boolean.FALSE;
         
@@ -2111,6 +2305,55 @@ public class ShenyuConfig {
          */
         public void setAdmins(final String admins) {
             this.admins = admins;
+        }
+    }
+
+    /** Admission budget for explicitly designated ordinary HTTP ingress paths. */
+    public static final class HttpRequestBudget {
+
+        private long timeoutMillis;
+
+        private Set<String> paths = Set.of();
+
+        /**
+         * Get the configured budget.
+         * @return milliseconds; zero disables admission timing
+         */
+        public long getTimeoutMillis() {
+            return timeoutMillis;
+        }
+
+        /**
+         * Set the budget for one logical request.
+         * @param timeoutMillis nonnegative milliseconds representable on the monotonic clock
+         */
+        public void setTimeoutMillis(final long timeoutMillis) {
+            if (timeoutMillis < 0 || timeoutMillis > Duration.ofNanos(Long.MAX_VALUE).toMillis()) {
+                throw new IllegalArgumentException("HTTP request budget must be a non-negative duration representable in nanoseconds");
+            }
+            this.timeoutMillis = timeoutMillis;
+        }
+
+        /**
+         * Get the selected ingress paths.
+         * @return immutable original raw paths
+         */
+        public Set<String> getPaths() {
+            return paths;
+        }
+
+        /**
+         * Select dedicated ordinary HTTP endpoints before any rewrite or plugin runs.
+         * @param paths exact absolute raw paths without a query or fragment
+         */
+        public void setPaths(final Set<String> paths) {
+            Set<String> selected = Set.copyOf(paths);
+            for (String path : selected) {
+                if (!path.startsWith("/") || !path.equals(URI.create(path).getRawPath()) || path.contains("*")) {
+                    throw new IllegalArgumentException("HTTP request budget requires an exact absolute path: " + path);
+                }
+            }
+            this.paths = selected;
         }
     }
 }

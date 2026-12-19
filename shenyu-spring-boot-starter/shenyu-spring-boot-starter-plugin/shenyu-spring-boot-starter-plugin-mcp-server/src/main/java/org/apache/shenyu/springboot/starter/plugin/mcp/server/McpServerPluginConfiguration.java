@@ -17,6 +17,7 @@
 
 package org.apache.shenyu.springboot.starter.plugin.mcp.server;
 
+import org.apache.shenyu.common.config.ShenyuConfig;
 import org.apache.shenyu.plugin.api.ShenyuPlugin;
 import org.apache.shenyu.plugin.base.handler.PluginDataHandler;
 import org.apache.shenyu.plugin.mcp.server.McpServerPlugin;
@@ -25,13 +26,17 @@ import org.apache.shenyu.plugin.mcp.server.manager.ShenyuMcpServerManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.http.codec.ServerCodecConfigurer;
+
+import java.util.Objects;
 
 /**
  * The type Mock plugin configuration.
  */
 @ConditionalOnProperty(prefix = "shenyu.plugins.mcp.server", name = "enabled", havingValue = "true", matchIfMissing = true)
+@EnableConfigurationProperties(McpSessionProperties.class)
 public class McpServerPluginConfiguration {
     
     private static final Logger LOGGER = LoggerFactory.getLogger(McpServerPluginConfiguration.class);
@@ -55,9 +60,16 @@ public class McpServerPluginConfiguration {
 //        return RouterFunctions.route(RequestPredicates.all(), shenyuMcpServerManager::dispatch);
 //    }
     
-    @Bean
-    public ShenyuMcpServerManager shenyuMcpServerManager() {
-        return new ShenyuMcpServerManager();
+    /**
+     * Shenyu mcp server manager.
+     *
+     * @param shenyuConfig the shenyu config
+     * @param sessionProperties startup session limits
+     * @return the shenyu mcp server manager
+     */
+    @Bean(destroyMethod = "close")
+    public ShenyuMcpServerManager shenyuMcpServerManager(final ShenyuConfig shenyuConfig, final McpSessionProperties sessionProperties) {
+        return new ShenyuMcpServerManager(resolveCorsAllowedHeaders(shenyuConfig), sessionProperties.policy());
     }
 
     /**
@@ -77,11 +89,18 @@ public class McpServerPluginConfiguration {
      *
      * @param shenyuMcpServerManager the shenyu mcp server manager
      * @param configurer the server codec configurer
+     * @param shenyuConfig the shenyu config
      * @return the shenyu plugin
      */
     @Bean
     public ShenyuPlugin mcpServerPlugin(final ShenyuMcpServerManager shenyuMcpServerManager,
-                                        final ServerCodecConfigurer configurer) {
-        return new McpServerPlugin(shenyuMcpServerManager, configurer.getReaders());
+                                        final ServerCodecConfigurer configurer,
+                                        final ShenyuConfig shenyuConfig) {
+        return new McpServerPlugin(shenyuMcpServerManager, configurer.getReaders(), resolveCorsAllowedHeaders(shenyuConfig));
+    }
+
+    private String resolveCorsAllowedHeaders(final ShenyuConfig shenyuConfig) {
+        return Objects.nonNull(shenyuConfig) && Objects.nonNull(shenyuConfig.getCross())
+                ? shenyuConfig.getCross().getAllowedHeaders() : null;
     }
 }

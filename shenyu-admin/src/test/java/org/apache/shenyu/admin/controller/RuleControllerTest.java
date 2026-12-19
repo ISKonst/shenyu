@@ -36,6 +36,7 @@ import org.apache.shenyu.admin.utils.SessionUtil;
 import org.apache.shenyu.admin.utils.ShenyuResultMessage;
 import org.apache.shenyu.common.utils.DateUtils;
 import org.apache.shenyu.common.utils.GsonUtils;
+import org.apache.shiro.authz.UnauthorizedException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -60,6 +61,7 @@ import static org.apache.shenyu.common.constant.Constants.SYS_DEFAULT_NAMESPACE_
 import static org.hamcrest.core.Is.is;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -154,7 +156,7 @@ public final class RuleControllerTest {
                 .matchMode(0)
                 .name("/http/order/save")
                 .enabled(true)
-                .loged(true)
+                .logged(true)
                 .matchRestful(false)
                 .sort(1)
                 .handle("{\"loadBalance\":\"random\",\"retry\":0,\"timeout\":3000}")
@@ -197,7 +199,7 @@ public final class RuleControllerTest {
                 .matchMode(0)
                 .name("/http/order/update")
                 .enabled(true)
-                .loged(true)
+                .logged(true)
                 .matchRestful(false)
                 .sort(1)
                 .handle("{\"loadBalance\":\"random\",\"retry\":0,\"timeout\":3000}")
@@ -246,7 +248,7 @@ public final class RuleControllerTest {
             .matchMode(0)
             .name("/http/order/update")
             .enabled(true)
-            .loged(true)
+            .logged(true)
             .matchRestful(false)
             .sort(1)
             .handle("{\"loadBalance\":\"random\",\"retry\":0,\"timeout\":3000}")
@@ -273,4 +275,17 @@ public final class RuleControllerTest {
             .andReturn();
     }
 
+    @Test
+    public void shouldReturnNoPermissionMessageWhenDenied() throws Exception {
+        doThrow(new UnauthorizedException()).when(this.ruleService).enabledByIdsAndNamespaceId(any(), any(), any());
+        BatchCommonDTO batchCommonDTO = new BatchCommonDTO();
+        batchCommonDTO.setIds(Collections.singletonList("1"));
+        batchCommonDTO.setEnabled(false);
+        batchCommonDTO.setNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
+        this.mockMvc.perform(MockMvcRequestBuilders.post("/rule/batchEnabled")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(GsonUtils.getInstance().toJson(batchCommonDTO)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.message", is(ShenyuResultMessage.TOKEN_HAS_NO_PERMISSION)));
+    }
 }

@@ -29,6 +29,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import org.springframework.context.support.StaticApplicationContext;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -51,12 +52,15 @@ public class SpringMvcContractTest {
 
     private static final Method DEL;
 
+    private static final Method HEALTH;
+
     static {
         try {
             FIND_BY_ID = InvocationClient.class.getDeclaredMethod("findById", String.class);
             INSERT = InvocationClient.class.getDeclaredMethod("insert", MetaData.class);
             UPDATE = InvocationClient.class.getDeclaredMethod("update", MetaData.class);
             DEL = InvocationClient.class.getDeclaredMethod("del", String.class);
+            HEALTH = InvocationClient.class.getDeclaredMethod("health");
         } catch (NoSuchMethodException e) {
             throw new RuntimeException(e);
         }
@@ -95,6 +99,30 @@ public class SpringMvcContractTest {
         assertEquals(template.getHttpMethod(), ShenyuRequest.HttpMethod.DELETE);
     }
 
+    @Test
+    public void parseRootMappingRequestTemplateTest() {
+        SpringMvcContract contract = new SpringMvcContract();
+
+        RequestTemplate template = contract.parseRequestTemplate(HEALTH, bean);
+
+        assertSame(template.getMethod(), HEALTH);
+        assertEquals("", template.getPath());
+        assertEquals(ShenyuRequest.HttpMethod.GET, template.getHttpMethod());
+    }
+
+    @Test
+    public void preservesEmptyResolvedMethodMapping() throws NoSuchMethodException {
+        final SpringMvcContract contract = new SpringMvcContract();
+        final Method mapping = InvocationClient.class.getDeclaredMethod("optionalPath");
+        try (StaticApplicationContext context = new StaticApplicationContext()) {
+            contract.setResourceLoader(context);
+            when(bean.getPath()).thenReturn("");
+            assertEquals("", contract.parseRequestTemplate(mapping, bean).getPath());
+            when(bean.getPath()).thenReturn("/prefix");
+            assertEquals("/", contract.parseRequestTemplate(mapping, bean).getPath());
+        }
+    }
+
     @ShenyuClient(value = "invocationClient", path = "/dev/null")
     public interface InvocationClient {
 
@@ -129,6 +157,16 @@ public class SpringMvcContractTest {
          */
         @DeleteMapping("/delete")
         int del(@RequestParam("id") String id);
+
+        @GetMapping("${sdk.optional.path:}")
+        String optionalPath();
+
+        /**
+         * health check mapping.
+         * @return status
+         */
+        @GetMapping
+        String health();
     }
 
 }

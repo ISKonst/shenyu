@@ -19,16 +19,18 @@ package org.apache.shenyu.common.config;
 
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
-import org.junit.Test;
+import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Test cases for ShenyuConfig.
@@ -36,6 +38,42 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class ShenyuConfigTest {
     
     private final ShenyuConfig config = new ShenyuConfig();
+
+    @Test
+    public void testHttpRequestBudget() {
+        ShenyuConfig.HttpRequestBudget budget = new ShenyuConfig().getHttpRequestBudget();
+        assertEquals(0, budget.getTimeoutMillis());
+        assertTrue(budget.getPaths().isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> budget.setTimeoutMillis(-1));
+        assertThrows(IllegalArgumentException.class, () -> budget.setTimeoutMillis(Long.MAX_VALUE));
+        for (String path : List.of("relative", "//host/path", "/path?q=1", "/path#fragment", "/route/*")) {
+            assertThrows(IllegalArgumentException.class, () -> budget.setPaths(Set.of(path)));
+        }
+        budget.setPaths(Set.of("/orders", "/orders%2Fnew"));
+        assertEquals(Set.of("/orders", "/orders%2Fnew"), budget.getPaths());
+    }
+
+    @Test
+    public void testMatchCacheTtl() {
+        ShenyuConfig.MatchCacheConfig config = new ShenyuConfig.MatchCacheConfig();
+        assertEquals(60000L, config.getTtl());
+        config.setTtl(30000L);
+        assertEquals(30000L, config.getTtl());
+        assertThrows(IllegalArgumentException.class, () -> config.setTtl(0));
+        assertThrows(IllegalArgumentException.class, () -> config.setTtl(-1));
+    }
+
+    @Test
+    public void testSharedPoolMaximumDefaultsToCoreSize() {
+        ShenyuConfig.SharedPool pool = config.getSharedPool();
+        assertEquals(200, pool.getMaximumPoolSize());
+        pool.setCorePoolSize(300);
+        assertEquals(300, pool.getMaximumPoolSize());
+        pool.setMaximumPoolSize(400);
+        assertEquals(400, pool.getMaximumPoolSize());
+        pool.setCorePoolSize(350);
+        assertEquals(400, pool.getMaximumPoolSize());
+    }
 
     /**
      * test of shenyuConfig.

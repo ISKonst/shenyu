@@ -277,12 +277,12 @@ public class McpServiceEventListener extends AbstractContextRefreshedEventListen
         final String servletPath = StringUtils.defaultString(this.env.getProperty("spring.mvc.servlet.path"), "");
         final String servletContextPath = StringUtils.defaultString(this.env.getProperty("server.servlet.context-path"), "");
         final String rootPath = concatPaths(servletContextPath, servletPath);
+        final String prefix = concatPaths(getContextPath(), rootPath);
         for (String cp : classPaths) {
+            String classPath = env.resolvePlaceholders(cp);
             for (String mp : methodPaths) {
-                String path = concatPaths(cp, mp);
-                String prefix = concatPaths(getContextPath(), rootPath);
-                String finalPath = concatPaths(prefix, path);
-                combinedPaths.add(finalPath);
+                String path = concatPaths(classPath, env.resolvePlaceholders(mp));
+                combinedPaths.add(concatPaths(prefix, path));
             }
         }
         return combinedPaths;
@@ -304,6 +304,9 @@ public class McpServiceEventListener extends AbstractContextRefreshedEventListen
     @Override
     protected String buildApiSuperPath(final Class<?> clazz, final ShenyuMcpTool beanShenyuClient) {
         Server[] servers = beanShenyuClient.definition().servers();
+        if (servers.length == 0) {
+            return "";
+        }
         if (servers.length != 1) {
             log.warn("The shenyuMcp service supports only a single server entry. Please ensure that only one server is configured");
         }
@@ -363,7 +366,7 @@ public class McpServiceEventListener extends AbstractContextRefreshedEventListen
         validateClientConfig(shenyuMcpTool, url);
         JsonObject openApiJson = McpOpenApiGenerator.generateOpenApiJson(classShenyuClient, shenyuMcpTool, url);
         McpToolsRegisterDTO mcpToolsRegisterDTO = McpToolsRegisterDTOGenerator.generateRegisterDTO(shenyuMcpTool, openApiJson, url, namespaceId);
-        MetaDataRegisterDTO metaDataRegisterDTO = buildMetaDataDTO(bean, classShenyuClient, superPath, clazz, method, namespaceId);
+        MetaDataRegisterDTO metaDataRegisterDTO = buildMetaDataDTO(bean, classShenyuClient, url, clazz, method, namespaceId);
         metaDataRegisterDTO.setEnabled(shenyuMcpTool.getEnable());
         mcpToolsRegisterDTO.setMetaDataRegisterDTO(metaDataRegisterDTO);
         return mcpToolsRegisterDTO;

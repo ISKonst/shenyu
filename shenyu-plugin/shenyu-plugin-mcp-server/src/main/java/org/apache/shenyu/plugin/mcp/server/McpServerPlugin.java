@@ -17,9 +17,12 @@
 
 package org.apache.shenyu.plugin.mcp.server;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.enums.RpcTypeEnum;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
@@ -27,7 +30,6 @@ import org.apache.shenyu.plugin.api.context.ShenyuContext;
 import org.apache.shenyu.plugin.api.utils.RequestUrlUtils;
 import org.apache.shenyu.plugin.base.AbstractShenyuPlugin;
 import org.apache.shenyu.plugin.mcp.server.handler.McpServerPluginDataHandler;
-import org.apache.shenyu.plugin.mcp.server.holder.ShenyuMcpExchangeHolder;
 import org.apache.shenyu.plugin.mcp.server.manager.ShenyuMcpServerManager;
 import org.apache.shenyu.plugin.mcp.server.model.ShenyuMcpServer;
 import org.apache.shenyu.plugin.mcp.server.transport.ShenyuSseServerTransportProvider;
@@ -36,17 +38,20 @@ import org.apache.shenyu.plugin.mcp.server.transport.SseEventFormatter;
 import org.apache.shenyu.plugin.mcp.server.transport.MessageHandlingResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.codec.HttpMessageReader;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
-import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.nio.charset.StandardCharsets;
+import java.util.Set;
 
 /**
  * MCP (Model Context Protocol) Server Plugin for Shenyu Gateway.
@@ -61,6 +66,8 @@ import java.nio.charset.StandardCharsets;
 public class McpServerPlugin extends AbstractShenyuPlugin {
 
     private static final Logger LOG = LoggerFactory.getLogger(McpServerPlugin.class);
+
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     /**
      * Standard message endpoint path.
@@ -109,9 +116,18 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
      */
     private static final String BEARER_PREFIX = "Bearer ";
 
+    private static final String CORS_ALLOW_METHODS = "GET, POST, OPTIONS";
+
+    private static final String CORS_STREAMABLE_ALLOW_METHODS = "POST, OPTIONS";
+
+    private static final String CORS_FALLBACK_ALLOW_HEADERS =
+            "Content-Type, Mcp-Session-Id, Authorization, Last-Event-ID, Mcp-Protocol-Version, X-Request, XRequest, xrequest";
+
     private final ShenyuMcpServerManager shenyuMcpServerManager;
 
     private final List<HttpMessageReader<?>> messageReaders;
+
+    private final String configuredCorsAllowHeaders;
 
     /**
      * Constructs a new MCP server plugin.
@@ -121,8 +137,22 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
      */
     public McpServerPlugin(final ShenyuMcpServerManager shenyuMcpServerManager,
                            final List<HttpMessageReader<?>> messageReaders) {
+        this(shenyuMcpServerManager, messageReaders, null);
+    }
+
+    /**
+     * Constructs a new MCP server plugin.
+     *
+     * @param shenyuMcpServerManager   the MCP server manager for handling transport providers
+     * @param messageReaders           the HTTP message readers for request processing
+     * @param configuredCorsAllowHeaders CORS allow headers configured by {@code shenyu.cross.allowedHeaders}
+     */
+    public McpServerPlugin(final ShenyuMcpServerManager shenyuMcpServerManager,
+                           final List<HttpMessageReader<?>> messageReaders,
+                           final String configuredCorsAllowHeaders) {
         this.shenyuMcpServerManager = shenyuMcpServerManager;
         this.messageReaders = messageReaders;
+        this.configuredCorsAllowHeaders = configuredCorsAllowHeaders;
     }
 
     @Override
@@ -143,8 +173,17 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
         LOG.debug("Processing MCP request with URI: {}", uri);
 
         if (!shenyuMcpServerManager.canRoute(uri)) {
-            LOG.debug("URI not handled by MCP server, continuing chain: {}", uri);
-            return chain.execute(exchange);
+            ShenyuMcpServer server = McpServerPluginDataHandler.CACHED_SERVER.get().obtainHandle(selector.getId());
+            if (Objects.nonNull(server)) {
+                String serverPath = server.getPath();
+                String messageEndpoint = server.getMessageEndpoint();
+                shenyuMcpServerManager.getOrCreateMcpServerTransport(serverPath, messageEndpoint);
+                shenyuMcpServerManager.getOrCreateStreamableHttpTransport(serverPath + STREAMABLE_HTTP_PATH);
+            }
+            if (!shenyuMcpServerManager.canRoute(uri)) {
+                LOG.debug("URI not handled by MCP server, continuing chain: {}", uri);
+                return chain.execute(exchange);
+            }
         }
 
         LOG.debug("Handling MCP request for URI: {}", uri);
@@ -193,6 +232,10 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
                                        final ServerRequest request,
                                        final SelectorData selector,
                                        final String uri) {
+
+        if ("OPTIONS".equalsIgnoreCase(exchange.getRequest().getMethod().name())) {
+            return handleCorsPreflight(exchange, uri);
+        }
 
         if (isStreamableHttpProtocol(uri)) {
             return handleStreamableHttpRequest(exchange, chain, request, uri);
@@ -268,6 +311,19 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
     }
 
     /**
+     * Handles CORS preflight (OPTIONS) requests.
+     *
+     * @param exchange the server web exchange
+     * @return a Mono representing completion
+     */
+    private Mono<Void> handleCorsPreflight(final ServerWebExchange exchange, final String uri) {
+        exchange.getResponse().setStatusCode(HttpStatus.OK);
+        setCorsHeaders(exchange, resolveAllowMethods(uri));
+        exchange.getResponse().getHeaders().set("Access-Control-Max-Age", "3600");
+        return exchange.getResponse().setComplete();
+    }
+
+    /**
      * Handles Streamable HTTP MCP requests with unified endpoint processing.
      *
      * @param exchange the server web exchange
@@ -287,6 +343,10 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
                 shenyuMcpServerManager.getOrCreateStreamableHttpTransport(uri);
 
         setupSessionContext(exchange, chain);
+        final String sessionId = extractSessionId(exchange);
+        if (Objects.nonNull(sessionId)) {
+            transportProvider.bindExchange(sessionId, exchange);
+        }
 
         return processStreamableHttpEndpoint(exchange, transportProvider, request);
     }
@@ -315,12 +375,17 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
         // Handle MCP SSE/message requests by delegating to the transport provider
         // directly
         String messageEndpoint = server.getMessageEndpoint();
+        // server identity comes from the selector's canonical path: a custom message
+        // endpoint (e.g. /rpc) is not stripped by normalizeServerPath, so looking the
+        // transport up by the full request URI would create a second server whose
+        // session map cannot know the SSE session (#8045)
+        String serverPath = StringUtils.isNotBlank(server.getPath()) ? server.getPath() : uri;
 
         ShenyuSseServerTransportProvider transportProvider
-                = shenyuMcpServerManager.getOrCreateMcpServerTransport(uri, messageEndpoint);
+                = shenyuMcpServerManager.getOrCreateMcpServerTransport(serverPath, messageEndpoint);
 
         if (uri.endsWith(messageEndpoint)) {
-            setupSessionContext(exchange, chain);
+            setupSseSessionContext(exchange, chain, transportProvider);
             return handleMessageEndpoint(exchange, transportProvider, request);
         } else {
             return handleSseEndpoint(exchange, transportProvider, request);
@@ -338,8 +403,16 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
         if (Objects.nonNull(sessionId)) {
             exchange.getAttributes().put(MCP_SESSION_ID_ATTR, sessionId);
             exchange.getAttributes().put(Constants.CHAIN, chain);
-            ShenyuMcpExchangeHolder.put(sessionId, exchange);
             LOG.debug("Set up session context for sessionId: {}", sessionId);
+        }
+    }
+
+    private void setupSseSessionContext(final ServerWebExchange exchange,
+                                        final ShenyuPluginChain chain,
+                                        final ShenyuSseServerTransportProvider transportProvider) {
+        final String sessionId = extractSessionId(exchange);
+        if (Objects.nonNull(sessionId) && transportProvider.bindExchange(sessionId, exchange)) {
+            setupSessionContext(exchange, chain);
         }
     }
 
@@ -422,7 +495,16 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
         // Configure response
         configureStreamableHttpResponse(exchange, result);
 
+        // Notifications are acknowledged with 202 Accepted and an empty body
+        // per the Streamable HTTP spec: a null response body means no body
+        // should be written.
+        if (Objects.isNull(result.getResponseBody())) {
+            LOG.debug("Response body is null, completing response without body");
+            return exchange.getResponse().setComplete();
+        }
+
         // Write response body
+        exchange.getResponse().getHeaders().set("Content-Type", "application/json");
         final String responseBodyJson = result.getResponseBodyAsJson();
         final byte[] responseBytes = responseBodyJson.getBytes(StandardCharsets.UTF_8);
 
@@ -459,7 +541,6 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
 
         // Set standard headers
         setCorsHeaders(exchange);
-        exchange.getResponse().getHeaders().set("Content-Type", "application/json");
 
         // Clean up potentially conflicting headers
         exchange.getResponse().getHeaders().remove("Transfer-Encoding");
@@ -553,15 +634,21 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
                     exchange.getResponse().getHeaders().add("Content-Type", "application/json");
                     setCorsHeaders(exchange);
 
-                    // Create response body
-                    final String responseBody = String.format("{\"message\":\"%s\"}", result.getResponseBody());
-                    LOG.debug("Sending message response with length: {} chars", responseBody.length());
-
-                    return exchange.getResponse()
-                            .writeWith(Mono.just(exchange.getResponse().bufferFactory().wrap(responseBody.getBytes())));
+                    try {
+                        final byte[] responseBody = serializeMessageResponse(result.getResponseBody());
+                        LOG.debug("Sending message response with length: {} bytes", responseBody.length);
+                        return exchange.getResponse()
+                                .writeWith(Mono.just(exchange.getResponse().bufferFactory().wrap(responseBody)));
+                    } catch (JsonProcessingException e) {
+                        return Mono.error(e);
+                    }
                 })
                 .doOnSuccess(aVoid -> LOG.debug("Message response completed"))
                 .doOnError(error -> LOG.error("Error in message response: {}", error.getMessage(), error));
+    }
+
+    private byte[] serializeMessageResponse(final Object message) throws JsonProcessingException {
+        return OBJECT_MAPPER.writeValueAsBytes(Collections.singletonMap("message", message));
     }
 
     /**
@@ -570,11 +657,51 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
      * @param exchange the server web exchange
      */
     private void setCorsHeaders(final ServerWebExchange exchange) {
-        exchange.getResponse().getHeaders().set("Access-Control-Allow-Origin", "*");
-        exchange.getResponse().getHeaders().set("Access-Control-Allow-Headers",
-                "Content-Type, Mcp-Session-Id, Authorization, Last-Event-ID");
-        exchange.getResponse().getHeaders().set("Access-Control-Allow-Methods",
-                "GET, POST, OPTIONS");
+        setCorsHeaders(exchange, resolveAllowMethods(exchange.getRequest().getURI().getRawPath()));
+    }
+
+    private void setCorsHeaders(final ServerWebExchange exchange, final String allowMethods) {
+        exchange.getResponse().getHeaders().set("Access-Control-Allow-Origin", resolveAllowOrigin(exchange));
+        exchange.getResponse().getHeaders().set("Access-Control-Allow-Headers", resolveAllowHeaders(exchange));
+        exchange.getResponse().getHeaders().set("Access-Control-Allow-Methods", allowMethods);
+        mergeVaryHeaders(exchange);
+    }
+
+    private String resolveAllowMethods(final String uri) {
+        return isStreamableHttpProtocol(uri) ? CORS_STREAMABLE_ALLOW_METHODS : CORS_ALLOW_METHODS;
+    }
+
+    private String resolveAllowOrigin(final ServerWebExchange exchange) {
+        final String origin = exchange.getRequest().getHeaders().getFirst("Origin");
+        return Objects.nonNull(origin) && !origin.isBlank() ? origin : "*";
+    }
+
+    private String resolveAllowHeaders(final ServerWebExchange exchange) {
+        final Set<String> allowedHeaders = new LinkedHashSet<>();
+        final String allowHeaders = Objects.nonNull(configuredCorsAllowHeaders) && !configuredCorsAllowHeaders.isBlank()
+                ? configuredCorsAllowHeaders : CORS_FALLBACK_ALLOW_HEADERS;
+        for (String header : allowHeaders.split(",")) {
+            final String trimmed = header.trim();
+            if (!trimmed.isEmpty()) {
+                allowedHeaders.add(trimmed);
+            }
+        }
+        return String.join(", ", allowedHeaders);
+    }
+
+    private void mergeVaryHeaders(final ServerWebExchange exchange) {
+        final Set<String> varyValues = new LinkedHashSet<>();
+        for (String varyHeader : exchange.getResponse().getHeaders().getOrEmpty(HttpHeaders.VARY)) {
+            for (String varyValue : varyHeader.split(",")) {
+                final String trimmed = varyValue.trim();
+                if (!trimmed.isEmpty()) {
+                    varyValues.add(trimmed);
+                }
+            }
+        }
+        varyValues.add("Origin");
+        varyValues.add("Access-Control-Request-Headers");
+        exchange.getResponse().getHeaders().setVary(List.copyOf(varyValues));
     }
 
     /**
@@ -615,10 +742,9 @@ public class McpServerPlugin extends AbstractShenyuPlugin {
         }
 
         try {
-            final String errorResponse = new ObjectMapper()
-                    .writeValueAsString(errorBody);
+            final byte[] errorResponse = OBJECT_MAPPER.writeValueAsBytes(errorBody);
             return exchange.getResponse()
-                    .writeWith(Mono.just(exchange.getResponse().bufferFactory().wrap(errorResponse.getBytes())));
+                    .writeWith(Mono.just(exchange.getResponse().bufferFactory().wrap(errorResponse)));
         } catch (Exception e) {
             LOG.error("Error writing JSON response: {}", e.getMessage(), e);
             return Mono.empty();

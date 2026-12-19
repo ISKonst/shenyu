@@ -19,7 +19,6 @@
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="org.apache.shenyu.admin.mapper.OperationRecordLogMapper">
     <resultMap id="BaseResultMap" type="org.apache.shenyu.admin.model.entity.OperationRecordLog">
-        <id column="id" jdbcType="VARCHAR" property="id"/>
         <result column="id" jdbcType="BIGINT" property="id"/>
         <result column="color" jdbcType="VARCHAR" property="color"/>
         <result column="context" jdbcType="VARCHAR" property="context"/>
@@ -35,6 +34,18 @@
         operator,
         operation_time,
         operation_type
+    </sql>
+
+    <!-- Oracle binds the audit context as CLOB so large rule snapshots are not truncated as VARCHAR. -->
+    <sql id="Context_Value">
+        <choose>
+            <when test="_databaseId == 'oracle'">
+                #{context, jdbcType=CLOB, typeHandler=org.apache.shenyu.admin.mybatis.oracle.OracleClobStringTypeHandler}
+            </when>
+            <otherwise>
+                #{context, jdbcType=LONGVARCHAR}
+            </otherwise>
+        </choose>
     </sql>
 
     <delete id="deleteByBefore">
@@ -57,14 +68,17 @@
     </select>
 
     <select id="selectLimit" parameterType="java.lang.Integer" resultMap="BaseResultMap" databaseId="oracle">
+        SELECT * FROM (
         SELECT
         <include refid="Base_Column_List"/>
         FROM operation_record_log
-        where rownum <![CDATA[<=]]> #{limit}
-        <if test="username != null">
-            and operator = #{username}
-        </if>
+        <where>
+            <if test="username != null">
+                operator = #{username}
+            </if>
+        </where>
         order by operation_time desc
+        ) WHERE ROWNUM <![CDATA[<=]]> #{limit}
     </select>
 
     <select id="selectByCondition" resultType="org.apache.shenyu.admin.model.entity.OperationRecordLog">
@@ -73,10 +87,10 @@
         from operation_record_log
         where operation_time between #{condition.startTime} and #{condition.endTime}
         <if test="condition.keyword != null and condition.keyword != ''">
-            and context like concat('%',#{condition.keyword},'%')
+            and context like concat(concat('%',#{condition.keyword}),'%')
         </if>
         <if test="condition.excluded != null and condition.excluded != ''">
-            and context not like concat('%',#{condition.excluded},'%')
+            and context not like concat(concat('%',#{condition.excluded}),'%')
         </if>
         <if test="condition.type != null">
             and operation_type = #{condition.type}
@@ -104,7 +118,7 @@
             #{id},
         </if>
         #{color},
-        #{context},
+        <include refid="Context_Value"/>,
         #{operator},
         #{operationTime},
         #{operationType}

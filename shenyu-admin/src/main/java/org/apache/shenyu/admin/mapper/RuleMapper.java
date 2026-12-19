@@ -51,6 +51,22 @@ public interface RuleMapper extends ExistProvider {
     RuleDO selectById(String id);
 
     /**
+     * select rule by id and lock the row for the enclosing transaction.
+     *
+     * @param id primary key.
+     * @return {@linkplain RuleDO}
+     */
+    RuleDO selectByIdForUpdate(String id);
+
+    /**
+     * select rule namespace id by id.
+     *
+     * @param id primary key.
+     * @return namespace id, or null when the rule does not exist
+     */
+    String selectNamespaceIdById(String id);
+
+    /**
      * select rule by query.
      *
      * @param ruleQuery {@linkplain RuleQuery}
@@ -90,6 +106,15 @@ public interface RuleMapper extends ExistProvider {
      * @return the rule do
      */
     RuleDO findBySelectorIdAndName(@Param("selectorId") String selectorId, @Param("name") String name);
+
+    /**
+     * Find all rules with this name under a selector, including duplicate registrations.
+     *
+     * @param selectorId selector ID
+     * @param name rule name
+     * @return matching rules
+     */
+    List<RuleDO> listBySelectorIdAndName(@Param("selectorId") String selectorId, @Param("name") String name);
 
     /**
      * count rule by query.
@@ -146,6 +171,24 @@ public interface RuleMapper extends ExistProvider {
      * @return rows int
      */
     int deleteByIds(List<String> ids);
+
+    /**
+     * Select rules by ids and namespace id.
+     *
+     * @param ids primary keys
+     * @param namespaceId namespace id
+     * @return rule list
+     */
+    List<RuleDO> selectByIdsAndNamespaceId(@Param("ids") List<String> ids, @Param("namespaceId") String namespaceId);
+
+    /**
+     * Delete rules by ids and namespace id.
+     *
+     * @param ids primary keys
+     * @param namespaceId namespace id
+     * @return rows int
+     */
+    int deleteByIdsAndNamespaceId(@Param("ids") List<String> ids, @Param("namespaceId") String namespaceId);
 
     /**
      * list all.

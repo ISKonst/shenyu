@@ -26,11 +26,15 @@ import org.apache.shenyu.admin.model.custom.UserInfo;
 import org.apache.shenyu.admin.model.entity.DashboardUserDO;
 import org.apache.shenyu.admin.model.entity.PermissionDO;
 import org.apache.shenyu.admin.model.entity.ResourceDO;
+import org.apache.shenyu.admin.model.entity.RoleDO;
 import org.apache.shenyu.admin.model.entity.UserRoleDO;
+import org.apache.shenyu.admin.model.event.resource.BatchResourceDeletedEvent;
+import org.apache.shenyu.admin.model.event.role.BatchRoleDeletedEvent;
 import org.apache.shenyu.admin.model.vo.PermissionMenuVO;
 import org.apache.shenyu.admin.service.impl.PermissionServiceImpl;
 import org.apache.shenyu.admin.spring.SpringBeanUtils;
 import org.apache.shenyu.admin.utils.JwtUtils;
+import org.apache.shenyu.admin.utils.SessionUtil;
 import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.constant.ResourceTypeConstants;
 import org.apache.shiro.SecurityUtils;
@@ -57,8 +61,11 @@ import java.util.stream.Stream;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.collection.IsIterableContainingInAnyOrder.containsInAnyOrder;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -162,8 +169,69 @@ public final class PermissionServiceTest {
     }
     
     @Test
+    public void testGetPermissionMenuAddsTheRolesBoundInTheNamespace() {
+        final UserInfo operator = UserInfo.builder().userId("2").userName("operator").build();
+        final ResourceDO globalButton = buttonOf("global-button", "system:plugin:list");
+        final ResourceDO namespaceButton = buttonOf("namespace-button", "system:plugin:edit");
+        final ResourceDO superAdminButton = buttonOf("super-admin-button", "system:manager:add");
+        when(dashboardProperties.getOnlySuperAdminPermission()).thenReturn(Collections.singletonList("system:manager:add"));
+        when(mockResourceMapper.selectByUserName("operator")).thenReturn(Collections.singletonList(globalButton));
+        // a resource granted by both bindings is returned once, and a namespace binding does not lift the super administrator filter
+        when(mockResourceMapper.selectByUserNameAndNamespaceId("operator", "namespace-a")).thenReturn(Arrays.asList(globalButton, namespaceButton, superAdminButton));
+        SessionUtil.setLocalVisitor(operator);
+        try (MockedStatic<JwtUtils> mocked = mockStatic(JwtUtils.class)) {
+            mocked.when(JwtUtils::getUserInfo).thenReturn(operator);
+            assertThat(currentPermsOf(permissionServiceImplUnderTest.getPermissionMenu("namespace-a")), is(Arrays.asList("system:plugin:list", "system:plugin:edit")));
+            assertThat(currentPermsOf(permissionServiceImplUnderTest.getPermissionMenu("namespace-b")), is(Collections.singletonList("system:plugin:list")));
+        } finally {
+            SessionUtil.clean();
+        }
+    }
+
+    @Test
     public void testGetAuthPermByUserName() {
         final Set<String> result = permissionServiceImplUnderTest.getAuthPermByUserName("admin");
         assertThat(result.size(), is(1));
+    }
+
+    @Test
+    public void testOnResourcesDeletedEmpty() {
+        final BatchResourceDeletedEvent event = new BatchResourceDeletedEvent(Collections.emptyList(), "admin");
+        permissionServiceImplUnderTest.onResourcesDeleted(event);
+        verify(mockPermissionMapper, never()).deleteByResourceId(anyList());
+    }
+
+    @Test
+    public void testOnResourcesDeleted() {
+        final ResourceDO resourceDO = ResourceDO.builder().id("resource-1").build();
+        final BatchResourceDeletedEvent event = new BatchResourceDeletedEvent(Collections.singletonList(resourceDO), "admin");
+        permissionServiceImplUnderTest.onResourcesDeleted(event);
+        verify(mockPermissionMapper).deleteByResourceId(Collections.singletonList("resource-1"));
+    }
+
+    @Test
+    public void testOnRoleDeletedEmpty() {
+        final BatchRoleDeletedEvent event = new BatchRoleDeletedEvent(Collections.emptyList(), "admin");
+        permissionServiceImplUnderTest.onRoleDeleted(event);
+        verify(mockPermissionMapper, never()).deleteByObjectIds(anyList());
+    }
+
+    @Test
+    public void testOnRoleDeleted() {
+        final RoleDO roleDO = RoleDO.builder().id("role-1").build();
+        final BatchRoleDeletedEvent event = new BatchRoleDeletedEvent(Collections.singletonList(roleDO), "admin");
+        permissionServiceImplUnderTest.onRoleDeleted(event);
+        verify(mockPermissionMapper).deleteByObjectIds(Collections.singletonList("role-1"));
+    }
+
+    private ResourceDO buttonOf(final String id, final String perms) {
+        return ResourceDO.builder().id(id).title(id).resourceType(ResourceTypeConstants.MENU_TYPE_2).perms(perms)
+                .dateCreated(new Timestamp(1610940313000L))
+                .dateUpdated(new Timestamp(1610940313000L))
+                .build();
+    }
+
+    private List<String> currentPermsOf(final PermissionMenuVO menu) {
+        return menu.getCurrentAuth().stream().map(PermissionMenuVO.AuthPerm::getPerms).collect(Collectors.toList());
     }
 }

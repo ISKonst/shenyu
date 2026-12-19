@@ -26,11 +26,12 @@ import org.apache.shenyu.admin.model.vo.DashboardUserEditVO;
 import org.apache.shenyu.admin.model.vo.DashboardUserVO;
 import org.apache.shenyu.admin.model.vo.RoleVO;
 import org.apache.shenyu.admin.service.DashboardUserService;
+import org.apache.shenyu.admin.service.PasswordHashService;
 import org.apache.shenyu.admin.utils.SessionUtil;
 import org.apache.shenyu.admin.utils.ShenyuResultMessage;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shiro.mgt.DefaultSecurityManager;
-import org.apache.shiro.subject.SimplePrincipalMap;
+import org.apache.shiro.subject.SimplePrincipalCollection;
 import org.apache.shiro.subject.Subject;
 import org.apache.shiro.util.ThreadContext;
 import org.assertj.core.util.Lists;
@@ -47,11 +48,15 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 import static org.hamcrest.core.Is.is;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -73,6 +78,9 @@ public final class DashboardUserControllerTest {
 
     @Mock
     private DashboardUserService dashboardUserService;
+
+    @Mock
+    private PasswordHashService passwordHashService;
 
     private final DashboardUserVO dashboardUserVO = new DashboardUserVO("id",
             "userName",
@@ -104,14 +112,20 @@ public final class DashboardUserControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.message", is(ShenyuResultMessage.QUERY_SUCCESS)))
                 .andReturn();
+    }
 
-        final CommonPager<DashboardUserVO> commonPagerError = new CommonPager<>(new PageParameter(),
-                Collections.emptyList());
-        given(dashboardUserService.listByPage(any())).willReturn(commonPagerError);
-        mockMvc.perform(get(url))
+    @Test
+    public void queryDashboardUsersReturnsEmptyPage() throws Exception {
+        final CommonPager<DashboardUserVO> emptyPage = new CommonPager<>(new PageParameter(1, 12, 0), Collections.emptyList());
+        given(dashboardUserService.listByPage(any())).willReturn(emptyPage);
+        mockMvc.perform(get("/dashboardUser?userName=missing&currentPage=1&pageSize=12"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.message", is(ShenyuResultMessage.DASHBOARD_QUERY_ERROR)))
-                .andReturn();
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.message", is(ShenyuResultMessage.QUERY_SUCCESS)))
+                .andExpect(jsonPath("$.data.dataList").isEmpty())
+                .andExpect(jsonPath("$.data.page.totalCount", is(0)))
+                .andExpect(jsonPath("$.data.page.currentPage", is(1)))
+                .andExpect(jsonPath("$.data.page.pageSize", is(12)));
     }
 
     @Test
@@ -136,6 +150,7 @@ public final class DashboardUserControllerTest {
     @Test
     public void createDashboardUser() throws Exception {
         final String url = "/dashboardUser";
+        given(passwordHashService.encode("Admin@123")).willReturn("$2b$12$encoded-create");
         given(dashboardUserService.createOrUpdate(any())).willReturn(1);
         mockMvc.perform(post(url, dashboardUserDTO)
                 .content(GsonUtils.getInstance().toJson(dashboardUserDTO))
@@ -144,11 +159,13 @@ public final class DashboardUserControllerTest {
                 .andDo(print())
                 .andExpect(jsonPath("$.message", is(ShenyuResultMessage.CREATE_SUCCESS)))
                 .andExpect(jsonPath("$.data", is(1)));
+        verify(dashboardUserService).createOrUpdate(argThat(dto -> "$2b$12$encoded-create".equals(dto.getPassword())));
     }
 
     @Test
     public void updateDashboardUser() throws Exception {
         final String url = "/dashboardUser/2";
+        given(passwordHashService.encode("Admin@123")).willReturn("$2b$12$encoded-update");
         given(dashboardUserService.createOrUpdate(any())).willReturn(1);
         mockMvc.perform(put(url, dashboardUserDTO)
                 .content(GsonUtils.getInstance().toJson(dashboardUserDTO))
@@ -157,6 +174,23 @@ public final class DashboardUserControllerTest {
                 .andDo(print())
                 .andExpect(jsonPath("$.message", is(ShenyuResultMessage.UPDATE_SUCCESS)))
                 .andExpect(jsonPath("$.data", is(1)));
+        verify(dashboardUserService).createOrUpdate(argThat(dto -> "$2b$12$encoded-update".equals(dto.getPassword())));
+    }
+
+    @Test
+    public void updateDashboardUserWithBlankPassword() throws Exception {
+        final String url = "/dashboardUser/2";
+        dashboardUserDTO.setPassword(null);
+        given(dashboardUserService.createOrUpdate(any())).willReturn(1);
+        mockMvc.perform(put(url, dashboardUserDTO)
+                .content(GsonUtils.getInstance().toJson(dashboardUserDTO))
+                .contentType(MediaType.APPLICATION_JSON))
+                .andExpect(status().isOk())
+                .andDo(print())
+                .andExpect(jsonPath("$.message", is(ShenyuResultMessage.UPDATE_SUCCESS)))
+                .andExpect(jsonPath("$.data", is(1)));
+        verify(passwordHashService, never()).encode(any());
+        verify(dashboardUserService).createOrUpdate(argThat(dto -> Objects.isNull(dto.getPassword())));
     }
 
     @Test
@@ -175,13 +209,24 @@ public final class DashboardUserControllerTest {
     }
 
     @Test
+    public void revokeTokens() throws Exception {
+        final String url = "/dashboardUser/revoke/2";
+        given(dashboardUserService.revokeTokens("2")).willReturn(1);
+        mockMvc.perform(put(url))
+                .andExpect(status().isOk())
+                .andDo(print())
+                .andExpect(jsonPath("$.message", is(ShenyuResultMessage.UPDATE_SUCCESS)))
+                .andExpect(jsonPath("$.data", is(1)));
+        verify(dashboardUserService).revokeTokens("2");
+    }
+
+    @Test
     public void modifyPassword() throws Exception {
         final String url = "/dashboardUser/modify-password/2";
         UserInfo userInfo = UserInfo.builder().userId("2").userName("admin").build();
-        SimplePrincipalMap principalMap = new SimplePrincipalMap();
-        principalMap.put("real", userInfo);
+        SimplePrincipalCollection principals = new SimplePrincipalCollection(userInfo, "real");
         ThreadContext.bind(new DefaultSecurityManager());
-        ThreadContext.bind(new Subject.Builder().principals(principalMap).buildSubject());
+        ThreadContext.bind(new Subject.Builder().principals(principals).buildSubject());
 
         given(dashboardUserService.modifyPassword(any())).willReturn(1);
         mockMvc.perform(put(url, modifyPasswordDTO)
@@ -192,7 +237,7 @@ public final class DashboardUserControllerTest {
                 .andExpect(jsonPath("$.message", is(ShenyuResultMessage.UPDATE_SUCCESS)))
                 .andExpect(jsonPath("$.data", is(1)));
 
-        ThreadContext.bind(new Subject.Builder().principals(new SimplePrincipalMap()).buildSubject());
+        ThreadContext.bind(new Subject.Builder().principals(new SimplePrincipalCollection()).buildSubject());
         mockMvc.perform(put(url, modifyPasswordDTO)
                         .content(GsonUtils.getInstance().toJson(modifyPasswordDTO))
                         .contentType(MediaType.APPLICATION_JSON))
@@ -200,5 +245,45 @@ public final class DashboardUserControllerTest {
                 .andDo(print())
                 .andExpect(jsonPath("$.message", is(ShenyuResultMessage.DASHBOARD_USER_LOGIN_ERROR)));
 
+    }
+
+    @Test
+    public void modifyPasswordRejectsAnotherUserId() throws Exception {
+        bindPrincipal("2", "admin");
+        final String url = "/dashboardUser/modify-password/3";
+        // the body is caller-controlled, so none of its user names may widen the target
+        for (final String bodyUserName : Lists.newArrayList("admin", null, "editor")) {
+            final DashboardUserModifyPasswordDTO request =
+                    new DashboardUserModifyPasswordDTO(null, bodyUserName, "ShenYu=#.123", "editorOldPassword");
+            mockMvc.perform(put(url)
+                            .content(GsonUtils.getInstance().toJson(request))
+                            .contentType(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.message", is(ShenyuResultMessage.DASHBOARD_MODIFY_PASSWORD_ERROR)));
+        }
+        // denied before the target account is loaded or its old password verified
+        verify(dashboardUserService, never()).modifyPassword(any());
+    }
+
+    @Test
+    public void modifyPasswordTargetsTheAuthenticatedUserId() throws Exception {
+        bindPrincipal("2", "admin");
+        given(dashboardUserService.modifyPassword(any())).willReturn(1);
+        final DashboardUserModifyPasswordDTO request =
+                new DashboardUserModifyPasswordDTO(null, "editor", "ShenYu=#.123", "ShenYu=#.123");
+        mockMvc.perform(put("/dashboardUser/modify-password/2")
+                        .content(GsonUtils.getInstance().toJson(request))
+                        .contentType(MediaType.APPLICATION_JSON))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.message", is(ShenyuResultMessage.UPDATE_SUCCESS)))
+                .andExpect(jsonPath("$.data", is(1)));
+        verify(dashboardUserService).modifyPassword(argThat(dto -> "2".equals(dto.getId())));
+    }
+
+    private void bindPrincipal(final String userId, final String userName) {
+        final SimplePrincipalCollection principals = new SimplePrincipalCollection(
+                UserInfo.builder().userId(userId).userName(userName).build(), "real");
+        ThreadContext.bind(new DefaultSecurityManager());
+        ThreadContext.bind(new Subject.Builder().principals(principals).buildSubject());
     }
 }

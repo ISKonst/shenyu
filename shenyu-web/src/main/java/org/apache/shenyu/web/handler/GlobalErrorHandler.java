@@ -17,12 +17,16 @@
 
 package org.apache.shenyu.web.handler;
 
+import org.apache.shenyu.common.exception.StreamIdleTimeoutException;
 import org.apache.shenyu.plugin.api.result.ShenyuResultWrap;
+import org.apache.shenyu.plugin.api.utils.HttpRouteDeadline;
 import org.apache.shenyu.plugin.api.utils.WebFluxResultUtils;
 import org.apache.shenyu.plugin.base.alert.AlarmSender;
+import org.apache.shenyu.plugin.base.utils.SharedHttpRequestDeadline;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.web.reactive.error.ErrorWebExceptionHandler;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.server.reactive.ServerHttpRequest;
@@ -34,6 +38,7 @@ import reactor.core.publisher.Mono;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * GlobalErrorHandler.
@@ -52,7 +57,22 @@ public class GlobalErrorHandler implements ErrorWebExceptionHandler {
     @Override
     @NonNull
     public Mono<Void> handle(@NonNull final ServerWebExchange exchange, @NonNull final Throwable throwable) {
+        if (throwable instanceof StreamIdleTimeoutException && exchange.getResponse().isCommitted()) {
+            return Mono.error(throwable);
+        }
         LOG.error("handle error: {} formatError:{} throwable:", exchange.getLogPrefix(), formatError(throwable, exchange.getRequest()), throwable);
+        boolean deadlineError = Objects.nonNull(exchange.getAttribute(HttpRouteDeadline.REQUEST))
+                || throwable instanceof SharedHttpRequestDeadline.Expired || throwable.getCause() instanceof StreamIdleTimeoutException;
+        if (deadlineError && throwable instanceof ResponseStatusException status
+                && HttpStatus.GATEWAY_TIMEOUT.equals(status.getStatusCode())) {
+            if (exchange.getResponse().isCommitted()) {
+                return Mono.error(throwable);
+            }
+            // A timeout can follow upstream headers. They describe a different body from the error response.
+            exchange.getResponse().getHeaders().remove(HttpHeaders.CONTENT_ENCODING);
+            exchange.getResponse().getHeaders().remove(HttpHeaders.CONTENT_TYPE);
+            exchange.getResponse().getHeaders().remove(HttpHeaders.CONTENT_LENGTH);
+        }
         HttpStatusCode httpStatusCode;
         Object errorResult;
         String errorMsg = "";
@@ -61,9 +81,13 @@ public class GlobalErrorHandler implements ErrorWebExceptionHandler {
             errorResult = ShenyuResultWrap.error(exchange, httpStatusCode.value(), throwable.getMessage(), null);
             errorMsg = throwable.getMessage();
         } else if (throwable instanceof ResponseStatusException) {
-            httpStatusCode = ((ResponseStatusException) throwable).getStatusCode();
-            HttpStatus httpStatus = (HttpStatus) httpStatusCode;
-            String errMsg = StringUtils.hasLength(((ResponseStatusException) throwable).getReason()) ? ((ResponseStatusException) throwable).getReason() : httpStatus.getReasonPhrase();
+            ResponseStatusException responseStatusException = (ResponseStatusException) throwable;
+            httpStatusCode = responseStatusException.getStatusCode();
+            String errMsg = responseStatusException.getReason();
+            if (!StringUtils.hasLength(errMsg)) {
+                HttpStatus httpStatus = HttpStatus.resolve(httpStatusCode.value());
+                errMsg = Objects.isNull(httpStatus) ? httpStatusCode.toString() : httpStatus.getReasonPhrase();
+            }
             errorResult = ShenyuResultWrap.error(exchange, httpStatusCode.value(), errMsg, null);
             errorMsg = errMsg;
         } else {
@@ -91,5 +115,3 @@ public class GlobalErrorHandler implements ErrorWebExceptionHandler {
         return "Resolved [" + reason + "] for HTTP " + request.getMethod() + " " + request.getURI().getRawPath();
     }
 }
-
-

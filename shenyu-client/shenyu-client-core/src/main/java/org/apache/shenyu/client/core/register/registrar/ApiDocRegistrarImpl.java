@@ -17,7 +17,6 @@
 
 package org.apache.shenyu.client.core.register.registrar;
 
-import com.google.common.collect.ImmutableMap;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.client.core.constant.ShenyuClientConstants;
 import org.apache.shenyu.client.core.disruptor.ShenyuClientRegisterEventPublisher;
@@ -38,7 +37,6 @@ import org.jetbrains.annotations.NotNull;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Collectors;
 
@@ -51,10 +49,20 @@ public class ApiDocRegistrarImpl extends BaseApiRegistrarImpl {
     
     private final ShenyuClientRegisterEventPublisher publisher = ShenyuClientRegisterEventPublisher.getInstance();
     
-    private final ClientRegisterConfig clientRegisterConfig;
+    private final ProtocolClientConfigurations configurations;
     
     public ApiDocRegistrarImpl(final ClientRegisterConfig clientRegisterConfig) {
-        this.clientRegisterConfig = clientRegisterConfig;
+        this(clientRegisterConfig, List.of());
+    }
+
+    /**
+     * Construct a registrar using the settings of each enabled protocol.
+     *
+     * @param clientRegisterConfig primary configuration
+     * @param protocolConfigurations configurations supplied by the starters
+     */
+    public ApiDocRegistrarImpl(final ClientRegisterConfig clientRegisterConfig, final List<ClientRegisterConfig> protocolConfigurations) {
+        this.configurations = new ProtocolClientConfigurations(clientRegisterConfig, protocolConfigurations);
     }
     
     @Override
@@ -64,18 +72,22 @@ public class ApiDocRegistrarImpl extends BaseApiRegistrarImpl {
     
     @Override
     protected void doRegisterApi(final ApiBean.ApiDefinition api) {
+        String rpcType = ApiBeanUtil.getRpcType(api);
+        ClientRegisterConfig config = configurations.forApi(rpcType);
+        String contextPath = config.getContextPath();
+        String path = PathUtils.pathJoin(contextPath, api.getApiBean().getBeanPath(), api.getMethodPath());
         publisher.publishEvent(ApiDocRegisterDTO.builder()
                 .consume(getConsume(api))
                 .produce(getProduce(api))
                 .httpMethod(getHttpMethod(api))
-                .contextPath(clientRegisterConfig.getContextPath())
-                .document(getDocument(api))
-                .rpcType(getRpcType(api))
+                .contextPath(contextPath)
+                .document(getDocument(api, path, rpcType))
+                .rpcType(rpcType)
                 .version(getVersion(api))
                 .apiDesc(getApiDesc(api))
-                .ext(getExt(api))
+                .ext(getExt(api, config, rpcType))
                 .tags(buildTags(api))
-                .apiPath(getPath(api))
+                .apiPath(path)
                 .apiSource(getApiSource(api))
                 .apiOwner(getOwner(api))
                 .state(ApiStateEnum.PUBLISHED.getState())
@@ -100,21 +112,20 @@ public class ApiDocRegistrarImpl extends BaseApiRegistrarImpl {
         return "admin";
     }
     
-    private String getExt(final ApiBean.ApiDefinition api) {
+    private String getExt(final ApiBean.ApiDefinition api, final ClientRegisterConfig config, final String rpcType) {
         final String ext = api.getPropertiesValue("ext");
         if (StringUtils.isNotBlank(ext)) {
             return ext;
         }
         ApiDocRegisterDTO.ApiExt apiExt = new ApiDocRegisterDTO.ApiExt();
         
-        apiExt.setHost(clientRegisterConfig.getHost());
-        apiExt.setPort(clientRegisterConfig.getPort());
+        apiExt.setHost(config.getHost());
+        apiExt.setPort(config.getPort());
         apiExt.setServiceName(api.getApiBean().getBeanClass().getName());
         apiExt.setMethodName(api.getApiMethodName());
         apiExt.setParameterTypes(api.getParameterTypes());
-        apiExt.setRpcExt(api.getPropertiesValue("RpcExt"));
-        apiExt.setAddPrefixed(clientRegisterConfig.getAddPrefixed());
-        final String rpcType = getRpcType(api);
+        apiExt.setRpcExt(api.getPropertiesValue("rpcExt"));
+        apiExt.setAddPrefixed(config.getAddPrefixed());
         
         if (Objects.equals(rpcType, RpcTypeEnum.HTTP.getName())) {
             apiExt.setProtocol(ShenyuClientConstants.HTTP);
@@ -126,24 +137,13 @@ public class ApiDocRegistrarImpl extends BaseApiRegistrarImpl {
         return GsonUtils.getInstance().toJson(apiExt);
     }
     
-    private String getDocument(final ApiBean.ApiDefinition api) {
+    private String getDocument(final ApiBean.ApiDefinition api, final String path, final String rpcType) {
         final String document = api.getPropertiesValue("document");
         if (StringUtils.isNotBlank(document)) {
             return document;
         }
-        final String path = getPath(api);
-        final Map<String, Object> documentMap = ImmutableMap.<String, Object>builder()
-                .put("tags", buildTags(api))
-                .put("operationId", path)
-                .put("parameters", OpenApiUtils.generateDocumentParameters(path, api.getApiMethod()))
-                .put("responses", OpenApiUtils.generateDocumentResponse(path))
-                .put("responseType", Collections.singletonList(OpenApiUtils.parseReturnType(api.getApiMethod())))
-                .build();
-        return GsonUtils.getInstance().toJson(documentMap);
-    }
-    
-    private String getRpcType(final ApiBean.ApiDefinition api) {
-        return ApiBeanUtil.getRpcType(api);
+        RpcTypeEnum rpcTypeEnum = RpcTypeEnum.acquireByName(rpcType);
+        return OpenApiUtils.buildDocumentJson(buildTags(api), path, api.getApiMethod(), rpcTypeEnum);
     }
     
     private String getVersion(final ApiBean.ApiDefinition api) {
@@ -174,12 +174,8 @@ public class ApiDocRegistrarImpl extends BaseApiRegistrarImpl {
         return ApiSourceEnum.ANNOTATION_GENERATION.getValue();
     }
     
-    private String getPath(final ApiBean.ApiDefinition api) {
-        return PathUtils.pathJoin(clientRegisterConfig.getContextPath(), api.getApiBean().getBeanPath(), api.getMethodPath());
-    }
-    
     private String getProduce(final ApiBean.ApiDefinition api) {
-        final String produce = api.getPropertiesValue("produce");
+        final String produce = api.getPropertiesValue("produces");
         if (StringUtils.isBlank(produce)) {
             return ShenyuClientConstants.MEDIA_TYPE_ALL_VALUE;
         }
@@ -187,7 +183,7 @@ public class ApiDocRegistrarImpl extends BaseApiRegistrarImpl {
     }
     
     private static String getConsume(final ApiBean.ApiDefinition api) {
-        final String consume = api.getPropertiesValue("consume");
+        final String consume = api.getPropertiesValue("consumes");
         if (StringUtils.isBlank(consume)) {
             return ShenyuClientConstants.MEDIA_TYPE_ALL_VALUE;
         }

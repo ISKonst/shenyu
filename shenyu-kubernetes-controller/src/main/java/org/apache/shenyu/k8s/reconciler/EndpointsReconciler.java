@@ -32,16 +32,20 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.dto.convert.selector.DivideUpstream;
+import org.apache.shenyu.common.dto.convert.selector.WebSocketUpstream;
 import org.apache.shenyu.common.enums.PluginEnum;
-import org.apache.shenyu.common.exception.ShenyuException;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.k8s.cache.IngressSelectorCache;
 import org.apache.shenyu.k8s.cache.ServiceIngressCache;
+import org.apache.shenyu.k8s.common.IngressUtils;
+import org.apache.shenyu.k8s.common.IngressBackendPort;
+import org.apache.shenyu.k8s.common.ServiceIngressRelation;
 import org.apache.shenyu.k8s.repository.ShenyuCacheRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -53,6 +57,8 @@ import java.util.Set;
 public class EndpointsReconciler implements Reconciler {
 
     private static final Logger LOG = LoggerFactory.getLogger(EndpointsReconciler.class);
+
+    private static final Set<String> ENDPOINT_UPSTREAM_PLUGINS = new HashSet<>(Arrays.asList(PluginEnum.DIVIDE.getName(), PluginEnum.WEB_SOCKET.getName()));
 
     private final Lister<V1Ingress> ingressLister;
 
@@ -88,7 +94,7 @@ public class EndpointsReconciler implements Reconciler {
      */
     @Override
     public Result reconcile(final Request request) {
-        List<Pair<String, String>> ingressList = ServiceIngressCache.getInstance().getIngressName(request.getNamespace(), request.getName());
+        List<ServiceIngressRelation> ingressList = ServiceIngressCache.getInstance().getIngressName(request.getNamespace(), request.getName());
         if (CollectionUtils.isEmpty(ingressList)) {
             return new Result(false);
         }
@@ -101,42 +107,90 @@ public class EndpointsReconciler implements Reconciler {
             return new Result(false);
         }
 
-        // 1. Obtain upstream according to endpoints
-        List<DivideUpstream> upstreamList = getUpstreamFromEndpoints(v1Endpoints);
-
-        // 2. Update the handler of the selector
-        List<SelectorData> totalSelectors = shenyuCacheRepository.findSelectorDataList(PluginEnum.DIVIDE.getName());
-        Set<String> needUpdateSelectorId = new HashSet<>();
-        //TODO Adaptation of other plugins
-        ingressList.forEach(item -> {
-            List<String> selectorIdList = IngressSelectorCache.getInstance().get(item.getLeft(), item.getRight(), PluginEnum.DIVIDE.getName());
-            needUpdateSelectorId.addAll(selectorIdList);
-        });
-        totalSelectors.forEach(selectorData -> {
-            if (needUpdateSelectorId.contains(selectorData.getId())) {
-                SelectorData newSelectorData = SelectorData.builder().id(selectorData.getId())
-                        .pluginId(selectorData.getPluginId())
-                        .pluginName(selectorData.getPluginName())
-                        .name(selectorData.getName())
-                        .matchMode(selectorData.getMatchMode())
-                        .type(selectorData.getType())
-                        .sort(selectorData.getSort())
-                        .enabled(selectorData.getEnabled())
-                        .logged(selectorData.getLogged())
-                        .continued(selectorData.getContinued())
-                        .handle(GsonUtils.getInstance().toJson(upstreamList))
-                        .conditionList(selectorData.getConditionList())
-                        .matchRestful(selectorData.getMatchRestful()).build();
-                shenyuCacheRepository.saveOrUpdateSelectorData(newSelectorData);
-            }
-        });
+        updateSelectors(ingressList, v1Endpoints, PluginEnum.DIVIDE.getName());
+        updateSelectors(ingressList, v1Endpoints, PluginEnum.WEB_SOCKET.getName());
         LOG.info("Update selector for endpoint {}", request);
 
         return new Result(false);
     }
 
-    private List<DivideUpstream> getUpstreamFromEndpoints(final V1Endpoints v1Endpoints) {
+    private void updateSelectors(final List<ServiceIngressRelation> ingressList, final V1Endpoints v1Endpoints, final String pluginName) {
+        if (!ENDPOINT_UPSTREAM_PLUGINS.contains(pluginName)) {
+            return;
+        }
+        List<SelectorData> totalSelectors = shenyuCacheRepository.findSelectorDataList(pluginName);
+        if (CollectionUtils.isEmpty(totalSelectors)) {
+            return;
+        }
+        for (ServiceIngressRelation relation : ingressList) {
+            List<String> selectorIdList = IngressSelectorCache.getInstance()
+                    .get(relation.getIngressNamespace(), relation.getIngressName(), pluginName);
+            if (CollectionUtils.isEmpty(selectorIdList)) {
+                continue;
+            }
+            // each ingress selects its own service port, so the upstream handle of an ingress must
+            // be rebuilt with the endpoints of that port
+            V1Ingress ingress = ingressLister.namespace(relation.getIngressNamespace()).get(relation.getIngressName());
+            String handle = getUpstreamHandle(endpointAddresses(v1Endpoints, relation.getPort()), pluginName, ingress);
+            if (Objects.isNull(handle)) {
+                LOG.info("Cannot find endpoint addresses of the backend port {} for ingress {}/{}",
+                        relation.getPort(), relation.getIngressNamespace(), relation.getIngressName());
+                continue;
+            }
+            totalSelectors.forEach(selectorData -> {
+                if (selectorIdList.contains(selectorData.getId())) {
+                    SelectorData newSelectorData = SelectorData.builder().id(selectorData.getId())
+                            .pluginId(selectorData.getPluginId())
+                            .pluginName(selectorData.getPluginName())
+                            .name(selectorData.getName())
+                            .matchMode(selectorData.getMatchMode())
+                            .type(selectorData.getType())
+                            .sort(selectorData.getSort())
+                            .enabled(selectorData.getEnabled())
+                            .logged(selectorData.getLogged())
+                            .continued(selectorData.getContinued())
+                            .handle(handle)
+                            .conditionList(selectorData.getConditionList())
+                            .matchRestful(selectorData.getMatchRestful()).build();
+                    shenyuCacheRepository.saveOrUpdateSelectorData(newSelectorData);
+                }
+            });
+        }
+    }
+
+    private String getUpstreamHandle(final List<Pair<V1EndpointAddress, String>> addresses, final String pluginName, final V1Ingress ingress) {
+        if (CollectionUtils.isEmpty(addresses)) {
+            return null;
+        }
+        if (PluginEnum.WEB_SOCKET.getName().equals(pluginName)) {
+            List<WebSocketUpstream> res = new ArrayList<>();
+            addresses.forEach(pair -> res.add(WebSocketUpstream.builder()
+                    .upstreamUrl(pair.getLeft().getIp() + ":" + pair.getRight())
+                    .weight(100)
+                    .protocol("ws://")
+                    .warmup(0)
+                    .status(true)
+                    .host("")
+                    .build()));
+            return GsonUtils.getInstance().toJson(res);
+        }
         List<DivideUpstream> res = new ArrayList<>();
+        for (int i = 0; i < addresses.size(); i++) {
+            Pair<V1EndpointAddress, String> pair = addresses.get(i);
+            DivideUpstream upstream = new DivideUpstream();
+            upstream.setUpstreamUrl(pair.getLeft().getIp() + ":" + pair.getRight());
+            upstream.setWeight(100);
+            upstream.setProtocol(IngressUtils.getUpstreamProtocol(Objects.isNull(ingress) ? null : ingress.getMetadata().getAnnotations(), i, "http://"));
+            upstream.setWarmup(0);
+            upstream.setStatus(true);
+            upstream.setUpstreamHost("");
+            res.add(upstream);
+        }
+        return GsonUtils.getInstance().toJson(res);
+    }
+
+    private List<Pair<V1EndpointAddress, String>> endpointAddresses(final V1Endpoints v1Endpoints, final IngressBackendPort backendPort) {
+        List<Pair<V1EndpointAddress, String>> res = new ArrayList<>();
         List<V1EndpointSubset> subsets = v1Endpoints.getSubsets();
         if (CollectionUtils.isNotEmpty(subsets)) {
             for (V1EndpointSubset subset : subsets) {
@@ -145,10 +199,10 @@ public class EndpointsReconciler implements Reconciler {
                 if (CollectionUtils.isEmpty(ports) || CollectionUtils.isEmpty(addresses)) {
                     continue;
                 }
-                CoreV1EndpointPort endpointPort = ports.stream()
-                        .filter(coreV1EndpointPort -> "TCP".equals(coreV1EndpointPort.getProtocol()))
-                        .findFirst()
-                        .orElseThrow(() -> new ShenyuException("Can't find port from endpoints"));
+                CoreV1EndpointPort endpointPort = IngressBackendPort.selectEndpointPort(ports, backendPort);
+                if (Objects.isNull(endpointPort)) {
+                    continue;
+                }
                 String port = null;
                 if (endpointPort.getPort() > 0) {
                     port = String.valueOf(endpointPort.getPort());
@@ -159,17 +213,8 @@ public class EndpointsReconciler implements Reconciler {
                     }
                 }
                 for (V1EndpointAddress address : addresses) {
-                    String ip = address.getIp();
-                    if (Objects.nonNull(ip)) {
-                        DivideUpstream upstream = new DivideUpstream();
-                        upstream.setUpstreamUrl(ip + ":" + port);
-                        upstream.setWeight(100);
-                        // TODO support config protocol in annotation
-                        upstream.setProtocol("http://");
-                        upstream.setWarmup(0);
-                        upstream.setStatus(true);
-                        upstream.setUpstreamHost("");
-                        res.add(upstream);
+                    if (Objects.nonNull(address.getIp()) && Objects.nonNull(port)) {
+                        res.add(Pair.of(address, port));
                     }
                 }
             }

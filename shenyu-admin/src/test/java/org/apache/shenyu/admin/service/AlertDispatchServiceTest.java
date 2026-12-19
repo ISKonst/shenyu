@@ -17,6 +17,10 @@
 
 package org.apache.shenyu.admin.service;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxy;
+import ch.qos.logback.core.read.ListAppender;
 import org.apache.shenyu.admin.mapper.AlertReceiverMapper;
 import org.apache.shenyu.admin.service.impl.AlertDispatchServiceImpl;
 import org.apache.shenyu.alert.AlertNotifyHandler;
@@ -32,6 +36,7 @@ import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Field;
 import java.util.Arrays;
@@ -40,18 +45,18 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -130,7 +135,7 @@ public class AlertDispatchServiceTest {
     void testDispatchAlertSuccess() throws InterruptedException {
         final AlertReceiverDTO receiver = createTestReceiver(EMAIL_TYPE, true, false);
         
-        when(alertReceiverMapper.selectAll()).thenReturn(Arrays.asList(receiver));
+        when(alertReceiverMapper.selectByNamespaceId(TEST_NAMESPACE_ID)).thenReturn(Arrays.asList(receiver));
         
         final CountDownLatch latch = new CountDownLatch(1);
         final AlarmContent alarmContent = createTestAlarmContent();
@@ -148,7 +153,7 @@ public class AlertDispatchServiceTest {
         
         // Verify handler was called
         Mockito.verify(emailHandler, times(1)).send(eq(receiver), eq(alarmContent));
-        verify(alertReceiverMapper, times(1)).selectAll();
+        verify(alertReceiverMapper, times(1)).selectByNamespaceId(TEST_NAMESPACE_ID);
     }
 
     @Test
@@ -164,7 +169,7 @@ public class AlertDispatchServiceTest {
         verify(emailHandler, never()).send(any(), any());
         verify(webhookHandler, never()).send(any(), any());
         verify(wechatHandler, never()).send(any(), any());
-        verify(alertReceiverMapper, never()).selectAll();
+        verify(alertReceiverMapper, never()).selectByNamespaceId(TEST_NAMESPACE_ID);
     }
 
     @Test
@@ -172,7 +177,7 @@ public class AlertDispatchServiceTest {
         final AlertReceiverDTO emailReceiver = createTestReceiver(EMAIL_TYPE, true, false);
         final AlertReceiverDTO webhookReceiver = createTestReceiver(WEBHOOK_TYPE, true, false);
         
-        when(alertReceiverMapper.selectAll()).thenReturn(Arrays.asList(emailReceiver, webhookReceiver));
+        when(alertReceiverMapper.selectByNamespaceId(TEST_NAMESPACE_ID)).thenReturn(Arrays.asList(emailReceiver, webhookReceiver));
         
         final CountDownLatch latch = new CountDownLatch(2);
         final AlarmContent alarmContent = createTestAlarmContent();
@@ -198,30 +203,41 @@ public class AlertDispatchServiceTest {
     }
 
     @Test
-    void testDispatchAlertWithHandlerException() throws InterruptedException {
-        final AlertReceiverDTO receiver = createTestReceiver(EMAIL_TYPE, true, false);
-        
-        when(alertReceiverMapper.selectAll()).thenReturn(Arrays.asList(receiver));
-        
-        final CountDownLatch latch = new CountDownLatch(1);
-        final AlarmContent alarmContent = createTestAlarmContent();
-        
-        doAnswer(invocation -> {
-            latch.countDown();
-            throw new AlertNoticeException("Test exception");
-        }).when(emailHandler).send(any(AlertReceiverDTO.class), any(AlarmContent.class));
+    void testDispatchAlertLogsExceptionAndContinues() throws InterruptedException {
+        final AlertReceiverDTO email = createTestReceiver(EMAIL_TYPE, true, false);
+        final AlertReceiverDTO webhook = createTestReceiver(WEBHOOK_TYPE, true, false);
+        when(alertReceiverMapper.selectByNamespaceId(TEST_NAMESPACE_ID)).thenReturn(Arrays.asList(email, webhook));
 
-        alertDispatchService.dispatchAlert(alarmContent);
-        
-        assertTrue(latch.await(5, TimeUnit.SECONDS), "Alert dispatch should complete within 5 seconds");
-        
-        verify(emailHandler, times(1)).send(eq(receiver), eq(alarmContent));
+        final AlarmContent alert = createTestAlarmContent();
+        final AlertNoticeException failure = new AlertNoticeException("Test exception");
+        doThrow(failure).when(emailHandler).send(email, alert);
+        final CountDownLatch delivered = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            delivered.countDown();
+            return null;
+        }).when(webhookHandler).send(webhook, alert);
+
+        final Logger logger = (Logger) LoggerFactory.getLogger(AlertDispatchServiceImpl.class);
+        final ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            alertDispatchService.dispatchAlert(alert);
+
+            assertTrue(delivered.await(5, TimeUnit.SECONDS), "Dispatch should continue after a failed receiver");
+            assertTrue(appender.list.stream().anyMatch(event -> event.getThrowableProxy() instanceof ThrowableProxy proxy
+                    && proxy.getThrowable() == failure), "Dispatch should log the original exception");
+            verify(emailHandler).send(email, alert);
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
     }
 
     @Test
     void testClearCache() throws Exception {
         final AlertReceiverDTO receiver = createTestReceiver(EMAIL_TYPE, true, false);
-        when(alertReceiverMapper.selectAll()).thenReturn(Arrays.asList(receiver));
+        when(alertReceiverMapper.selectByNamespaceId(TEST_NAMESPACE_ID)).thenReturn(Arrays.asList(receiver));
         
         final CountDownLatch latch = new CountDownLatch(1);
         final AlarmContent alarmContent = createTestAlarmContent();
@@ -234,12 +250,12 @@ public class AlertDispatchServiceTest {
         alertDispatchService.dispatchAlert(alarmContent);
         assertTrue(latch.await(5, TimeUnit.SECONDS));
         
-        final AtomicReference<List<AlertReceiverDTO>> cacheRef = getAlertReceiverReference();
-        assertNotNull(cacheRef.get());
+        final ConcurrentMap<String, List<AlertReceiverDTO>> cache = getAlertReceiverCache();
+        assertNotNull(cache.get(TEST_NAMESPACE_ID));
         
         alertDispatchService.clearCache();
         
-        assertNull(cacheRef.get());
+        assertTrue(cache.isEmpty());
     }
 
     @Test
@@ -293,7 +309,7 @@ public class AlertDispatchServiceTest {
         final AlarmContent alarmContent = createTestAlarmContent();
         final AlertReceiverDTO matchAllReceiver = createTestReceiver(EMAIL_TYPE, true, true);
         
-        when(alertReceiverMapper.selectAll()).thenReturn(Arrays.asList(matchAllReceiver));
+        when(alertReceiverMapper.selectByNamespaceId(TEST_NAMESPACE_ID)).thenReturn(Arrays.asList(matchAllReceiver));
         
         final CountDownLatch latch = new CountDownLatch(1);
         doAnswer(invocation -> {
@@ -312,7 +328,7 @@ public class AlertDispatchServiceTest {
         final AlarmContent alarmContent = createTestAlarmContent();
         final AlertReceiverDTO disabledReceiver = createTestReceiver(EMAIL_TYPE, false, false);
         
-        when(alertReceiverMapper.selectAll()).thenReturn(Arrays.asList(disabledReceiver));
+        when(alertReceiverMapper.selectByNamespaceId(TEST_NAMESPACE_ID)).thenReturn(Arrays.asList(disabledReceiver));
         
         alertDispatchService.dispatchAlert(alarmContent);
         
@@ -332,7 +348,7 @@ public class AlertDispatchServiceTest {
         final AlertReceiverDTO nonMatchingReceiver = createTestReceiver(WEBHOOK_TYPE, true, false);
         nonMatchingReceiver.setNamespaceId("different-namespace");
         
-        when(alertReceiverMapper.selectAll()).thenReturn(Arrays.asList(matchingReceiver, nonMatchingReceiver));
+        when(alertReceiverMapper.selectByNamespaceId(TEST_NAMESPACE_ID)).thenReturn(Arrays.asList(matchingReceiver, nonMatchingReceiver));
         
         final CountDownLatch latch = new CountDownLatch(1);
         doAnswer(invocation -> {
@@ -359,7 +375,7 @@ public class AlertDispatchServiceTest {
         final AlertReceiverDTO nonMatchingReceiver = createTestReceiver(WEBHOOK_TYPE, true, false);
         nonMatchingReceiver.setLevels(Arrays.asList((byte) 0, (byte) 2));
         
-        when(alertReceiverMapper.selectAll()).thenReturn(Arrays.asList(matchingReceiver, nonMatchingReceiver));
+        when(alertReceiverMapper.selectByNamespaceId(TEST_NAMESPACE_ID)).thenReturn(Arrays.asList(matchingReceiver, nonMatchingReceiver));
         
         final CountDownLatch latch = new CountDownLatch(1);
         doAnswer(invocation -> {
@@ -393,7 +409,7 @@ public class AlertDispatchServiceTest {
         nonMatchingLabels.put("service", "api");
         nonMatchingReceiver.setLabels(nonMatchingLabels);
         
-        when(alertReceiverMapper.selectAll()).thenReturn(Arrays.asList(matchingReceiver, nonMatchingReceiver));
+        when(alertReceiverMapper.selectByNamespaceId(TEST_NAMESPACE_ID)).thenReturn(Arrays.asList(matchingReceiver, nonMatchingReceiver));
         
         final CountDownLatch latch = new CountDownLatch(1);
         doAnswer(invocation -> {
@@ -418,7 +434,7 @@ public class AlertDispatchServiceTest {
         requiredLabels.put("service", "gateway");
         receiverWithLabels.setLabels(requiredLabels);
 
-        when(alertReceiverMapper.selectAll()).thenReturn(Arrays.asList(receiverWithLabels));
+        when(alertReceiverMapper.selectByNamespaceId(TEST_NAMESPACE_ID)).thenReturn(Arrays.asList(receiverWithLabels));
 
         alertDispatchService.dispatchAlert(alarmContent);
         
@@ -433,7 +449,7 @@ public class AlertDispatchServiceTest {
         final AlarmContent alarmContent = createTestAlarmContent();
         final AlertReceiverDTO receiver = createTestReceiver(EMAIL_TYPE, true, false);
         
-        when(alertReceiverMapper.selectAll()).thenReturn(Arrays.asList(receiver));
+        when(alertReceiverMapper.selectByNamespaceId(TEST_NAMESPACE_ID)).thenReturn(Arrays.asList(receiver));
         
         final CountDownLatch latch1 = new CountDownLatch(1);
         final CountDownLatch latch2 = new CountDownLatch(1);
@@ -455,7 +471,7 @@ public class AlertDispatchServiceTest {
         assertTrue(latch2.await(5, TimeUnit.SECONDS));
         
         // verify mapper is called only once (cache is used for second call)
-        verify(alertReceiverMapper, times(1)).selectAll();
+        verify(alertReceiverMapper, times(1)).selectByNamespaceId(TEST_NAMESPACE_ID);
         verify(emailHandler, times(2)).send(eq(receiver), eq(alarmContent));
     }
 
@@ -503,13 +519,13 @@ public class AlertDispatchServiceTest {
     }
 
     @SuppressWarnings("unchecked")
-    private AtomicReference<List<AlertReceiverDTO>> getAlertReceiverReference() {
+    private ConcurrentMap<String, List<AlertReceiverDTO>> getAlertReceiverCache() {
         try {
-            Field field = AlertDispatchServiceImpl.class.getDeclaredField("alertReceiverReference");
+            Field field = AlertDispatchServiceImpl.class.getDeclaredField("alertReceiverCache");
             field.setAccessible(true);
-            return (AtomicReference<List<AlertReceiverDTO>>) field.get(alertDispatchService);
+            return (ConcurrentMap<String, List<AlertReceiverDTO>>) field.get(alertDispatchService);
         } catch (Exception e) {
-            throw new RuntimeException("Failed to get alertReceiverReference field", e);
+            throw new RuntimeException("Failed to get alertReceiverCache field", e);
         }
     }
 

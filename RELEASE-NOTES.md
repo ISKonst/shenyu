@@ -1,3 +1,332 @@
+## 2.7.3
+
+### Gateway Matching
+
+- Gateway deployments can set `shenyu.match-sort-first: true` to prefer a lower
+  `sort` when multiple selectors or conditional rules match. Equal sort values
+  use the existing condition specificity score. The default is `false`, which
+  gives specificity first priority.
+- Before enabling the option, compare selector, rule and resulting plugin
+  actions for overlapping routes in staging. A different selector can expose a
+  different rule set. Set the same value on all gateway replicas and restart
+  them to apply the change.
+
+## 2.7.2
+
+### Dependency Upgrade Notes
+
+- Spring Cloud moves to the 2025.0.3 release train (4.3.3 for Commons,
+  OpenFeign and Netflix) to match Spring Boot 3.5. OkHttp and its logging
+  interceptor are managed together at 4.12.0; Lettuce moves to 6.6.0.RELEASE
+  to match Spring Data Redis in the Boot dependency baseline.
+- MyBatis Spring Boot Starter moves to 3.0.5 and Springdoc OpenAPI moves to
+  2.8.17 with Swagger Models 2.2.47, aligning their integrations with Boot 3.5.
+- Transitive dependency fixes include Log4j 2.25.5, Commons Compress 1.28.0,
+  HttpClient 4.5.14, Vert.x 4.5.27, Rhino 1.7.15.1, Bouncy Castle 1.85,
+  Snappy 1.1.10.9 and Fastjson 2.0.66 (the Fastjson 1 API compatibility module).
+  LZ4 moves from the archived `org.lz4` implementation to the maintained
+  `at.yawk.lz4:lz4-java` 1.11.4; legacy transitive coordinates are relocated.
+- Spring Framework remains on 6.2.19. This upgrade does not resolve
+  CVE-2026-47884 (XsltView with implicit view names and wildcard mappings) or
+  CVE-2026-47890 (SSE view fragments), or CVE-2026-47892 (WebFlux functional
+  header predicates deployed with DispatcherServlet). Their public fixes start
+  at Spring 7.0.9;
+  the Spring 6.2.20 fixes require enterprise support. Deployments using these
+  features must review the corresponding Spring security advisories.
+- MCP SDK moves to 0.18.3 with Spring AI 1.1.8. The DNS rebinding
+  advisory CVE-2026-35568 is fixed in SDK 1.0.0, whose Spring transports moved
+  to Spring AI 2.0. Deployments must validate Host and Origin headers as described
+  in the SDK advisory; this dependency upgrade does not resolve that advisory.
+- Existing OpenTelemetry API dependencies are aligned at 1.67.0 to include
+  upstream security fixes. This update adds no telemetry instrumentation.
+- The release dependency baseline moves to Spring Boot 3.5.16 and Shiro 2.2.1.
+  Custom authentication realms and integrations must be validated against these
+  versions before deployment. Patched Jackson and Tomcat versions are managed
+  explicitly ahead of the imported Boot dependency management.
+- Admin explicitly disables Shiro RememberMe and authenticates stateless tokens.
+  This prevents use of the cookie functionality affected by CVE-2026-56130
+  (GHSA-m8g6-vrr2-x7ff). Shiro 2.2.1 still matches the dependency advisory;
+  its library fix requires Shiro 3.0.0. Custom security managers must keep
+  RememberMe disabled or migrate to a fixed version before enabling it.
+- H2 moves from 1.4.200 to 2.3.232. An existing persistent H2 database requires
+  migration: stop Admin writers, back up the original database, export it with
+  `SCRIPT` using H2 1.4.200, then import the export into a fresh H2 2.3.232 database
+  with `RUNSCRIPT FROM 'backup.sql' FROM_1X`. Verify the migrated database before
+  switching Admin to it. Do not open a 1.4 database file directly with the new
+  driver. Rollback restores the old Admin binaries and the original database
+  backup together. The default in-memory H2 database has no persistent file to
+  migrate. See the [H2 migration guide](https://www.h2database.com/html/migration-to-v2.html).
+
+### API Changes
+
+- WASM loaders support opt-in startup execution deadlines and per-instance linear-memory
+  ceilings. Defaults remain disabled. Timed execution owns bounded workers, propagates
+  interruption and replaces interrupted instances after physical exit. See
+  [the limits contract](docs/wasm-execution-limits.md) for settings and host-function limits.
+
+- Apollo's in-tree registry, sync adapter, Admin listener and sync starter are
+  deprecated for transfer to plugin-store (#7599). All four remain available in
+  the release carrying this notice. Removal requires dev-list consensus, a full
+  released deprecation cycle, compatible external artifact publication and an
+  announced rollback window; no removal release is scheduled. See the
+  [migration guide](docs/plugin-store-apollo.md). Existing `apollo` type names,
+  keys and `ApolloPathConstants` remain compatibility contracts.
+
+- `MemorySafeLRUMap` is deprecated since 2.7.2. The class, public constructors,
+  serialization identifier and existing behavior are retained for downstream
+  source and binary compatibility. No removal release is scheduled; a future
+  removal requires a public API compatibility review and advance release notice.
+  For caches accessed through the `Map` API, consider the existing
+  `WindowTinyLFUMap` with an explicit maximum entry count, for example
+  `new WindowTinyLFUMap<>(maximumEntries)`. Choose that count for the application's
+  working set: the old `maxFreeMemory` argument is a free-memory threshold in
+  bytes, not an entry count. Review the different eviction policy, non-null
+  key/value requirements and absence of `LRUMap`-specific operations. Code that
+  relies on memory-pressure eviction should retain `MemorySafeLRUMap` until an
+  equivalent policy is chosen; `WindowTinyLFUMap` does not implement that
+  threshold. (#7444)
+
+- `DiscoveryUpstreamDataSubscriber#unSubscribe(DiscoverySyncData)` has been replaced by `unSubscribe(DiscoveryUpstreamKey)`. Downstream implementations must update their method signature; this is a source- and binary-incompatible change. (#7289)
+
+### Observability
+
+- Divide Canary routing exports `shenyu_canary_requests_total` by configured
+  selector/rule, partition and terminal outcome, `shenyu_canary_fallback_total`
+  for successful initial Canary-to-Stable fallback, and
+  `shenyu_canary_decision_duration_seconds` for the initial decision only.
+  Internal retries do not add logical requests. These metrics use the existing
+  Metrics plugin and Prometheus endpoint; `shenyu_execute_latency_millis`
+  retains its existing labels, unit and recording behavior.
+
+### Behavior Changes
+
+- Agent Gateway's default order changes from 198 to 169. Matched MCP traffic now
+  terminates in Agent Gateway before `mcpServer`, Kafka/ElasticSearch logging,
+  sensitive-word filtering, Prompt, Token Limiter, RocketMQ logging and AI Proxy.
+  Deployments that previously relied on the later `mcpServer` handling an overlapping
+  path must review their selectors and explicit plugin orders; the migration changes
+  only old Agent Gateway sort values and does not rewrite custom orders.
+- **Breaking change:** HTTP `ELASTIC` pools now honor the configured connection count, acquisition
+  queue and timeout instead of forcing unlimited capacity. `FIXED` remains the
+  default with the same effective default limits. Configure
+  `shenyu.httpclient.pool.maxPendingAcquires` for an explicit queue bound;
+  `-1` removes the queue bound only; it does not remove the connection-count limit.
+  Existing ELASTIC deployments must review saturation behavior before upgrading. See the
+  [capacity and migration guide](docs/performance/http-connection-pools.md). (#7644)
+
+- `AbstractShenyuWasmPlugin()` now selects the JSON request/configuration/result
+  bridge rather than no-op host functions. Results require versioned UTF-8 JSON
+  within 1 MiB; invalid results fail the request with HTTP 500. Subclasses that
+  require the former no-op callbacks can call `super((Consumer<Store>) null)`;
+  the Consumer constructor retains custom adapters and existing overrides.
+  The default Java continuation hook now delegates to the chain and argument
+  IDs are generated automatically. Register a bean destroy method or call
+  `close()` explicitly for shutdown cleanup; no starter wiring is added. (#7561)
+
+- The `leastActive` load balancer now sees outstanding requests for the websocket
+  plugin and for apache dubbo gray routing, not only for the divide plugin. A
+  proxied websocket session is counted for as long as it runs, and a gray routed
+  RPC is counted from the moment the invoker starts it until its result
+  completes, so `leastActive` distributes by concurrent work on those paths
+  instead of falling back to weight. `shortestResponse` is unchanged outside the
+  divide plugin: it also needs the average elapsed time of successful requests,
+  which only divide records, so it keeps falling back to weight there. The grpc
+  picker, the tcp proxy and the java sdk rebuild their `Upstream` objects on every
+  call and remain weight-based for both algorithms.
+
+- In `DividePlugin`, `headerMaxSize` now accounts for the complete HTTP header
+  field section: header names, field values, line framing (`: ` and CRLF),
+  and section-terminating CRLF. Previously only header values were counted. Existing
+  deployments with strict `headerMaxSize` limits may see requests near the boundary
+  rejected; adjust `headerMaxSize` if needed. (#7818)
+
+- The MCP server plugin rebuilds the shared SSE transport whenever a selector
+  changes its message endpoint, not only its path. The transport advertises the
+  message endpoint from construction, so the previous behavior left clients
+  connecting to the stale endpoint. The rebuild tears down the existing SSE
+  sessions; clients reconnect and re-initialize against the new endpoint.
+  (#8044)
+
+- The cache plugin accepts opt-in `singleFlightEnabled` coalescing. When enabled,
+  concurrent requests that miss the same response cache key share one upstream
+  fill on that gateway instance instead of one per request, and the followers
+  replay the captured bytes as a cache hit would. A response that the cache would
+  not have stored, a fill that errors, a follower that waits longer than
+  `singleFlightWaitTimeoutMillis`, a full waiter set and a response above
+  `singleFlightMaxResponseBytes` all fall back to forwarding that request, so
+  coalescing never widens cache eligibility or merges responses kept apart by
+  cookie, `Vary` or cache-control rules. Bounds are set by
+  `singleFlightMaxKeys`, `singleFlightMaxWaiters`, `singleFlightWaitTimeoutMillis`,
+  `singleFlightFillTimeoutMillis` and `singleFlightMaxResponseBytes`. The feature
+  is disabled by default and absent configuration preserves the previous
+  one-forward-per-request behavior. Coordination is per gateway instance: replicas
+  still fill the same key independently and no distributed lock is taken. Set
+  `singleFlightWaitTimeoutMillis` to at least the upstream p99, otherwise slow
+  upstreams finish after followers have already given up and the burst is not
+  collapsed. (#7932)
+
+- Agent Gateway adds explicit local/remote resource lists, simple URI templates
+  and reads, with independent `allowedResources`/trusted resource grants and
+  server-namespaced remote identifiers. Remote resource discovery is disabled
+  by default and requires `aggregation.resources-enabled=true` in deployment
+  configuration. Existing tools-only deployments retain their discovery behavior;
+  resource reads reuse the owned cancellation/deadline and directory-generation
+  lifecycle. No generic file/URL fetching, prompts or subscriptions are added.
+- Agent Gateway accepts opt-in `mcp.httpTools` plans for fixed existing gateway
+  HTTP routes. GET/query and POST/query or flat scalar JSON-body mappings use
+  request-local plugin cursors, attributes and captured responses; upstream
+  configuration remains owned by existing routing plugins. Caller credentials,
+  cookies and web sessions are not delegated. Results pass through existing MCP
+  authorization, filtering and terminal metrics. No per-tool Java Bean or gateway
+  restart is required for rule updates; absent plans preserve previous behavior.
+
+- `shenyu.httpclient.keepAlive` now defaults to `true`, enabling persistent
+  upstream connections and reducing connection setup overhead. It previously
+  defaulted to `false` as a workaround for stale pooled connections being reset
+  by the peer (Reactor Netty issue #388).
+  Configure `shenyu.httpclient.pool.maxIdleTime` below the upstream or load balancer idle timeout
+  when using a fixed connection pool. If connection resets persist, restore
+  the previous behavior with `shenyu.httpclient.keepAlive=false`.
+  For a fixed pool, set `shenyu.httpclient.pool.maxConnections` explicitly to
+  size the connection limit for the deployment; the default follows Reactor Netty.
+- Opt-in named upstream connection-pool groups are available through
+  `shenyu.httpclient.pool-groups`. Groups must use the `FIXED` type, have an
+  explicit unique name other than `shenyu-proxy`, and configure a positive
+  `maxConnections` plus an omitted-or-positive `maxPendingAcquires` (at most 16
+  groups). A divide rule selects one with `poolGroup`; an unknown group returns
+  HTTP 503 instead of falling back. Definitions are read at startup only, and
+  deployments without `pool-groups` keep the existing shared pool unchanged.
+  Group metrics use Reactor Netty Micrometer meters when `metrics: true` and
+  `micrometer-core` is present; they are not exported by the ShenYu Prometheus
+  metrics endpoint in this release. See `docs/upstream-pool-groups.md`.
+- CORS origin patterns are compiled when the gateway starts. An invalid
+  `shenyu.cross.allowed-origin.origin-regex` now fails startup with
+  `PatternSyntaxException`, rather than failing the first matching request.
+  Validate the expression before deploying a configuration change.
+
+- The misspelled `loged` column of the `selector` and `rule` tables is renamed
+  to `logged`, together with the matching fields of the Admin REST DTOs/VOs
+  (`SelectorDTO`, `RuleDTO`, `SelectorVO`, `RuleVO`) and the gateway-side
+  `RuleData`. Existing deployments must run the `2.7.2-upgrade-2.7.3-*.sql`
+  script for their database dialect (MySQL, PostgreSQL, Oracle, openGauss,
+  OceanBase) before upgrading. Upgrade order matters: the field is part of the
+  admin-to-bootstrap sync contract, so upgrade all bootstrap instances before,
+  or together with, admin — a new admin emitting `logged` is not understood by
+  old bootstraps, and that direction cannot be tolerated in code. For one release the Admin REST layer keeps
+  accepting the old `loged` request field via a JSON alias, but responses
+  always use `logged`; stored rate-limiter handle JSON keeps parsing the old
+  `loged` key via a Gson alternate. REST API clients that read `loged` from
+  responses must switch to `logged`. (#7589)
+
+- HTTP client registration now treats non-success Admin responses as failures,
+  using the same bounded failback policy as transport errors (18 retry attempts
+  per pending task). The text response contract does not reliably distinguish
+  transient failures from permanent validation errors, so both consume that
+  budget. Heartbeat failures are reported to the caller. Unregistration retains
+  its existing policy: any successful Admin response is sufficient, and failure
+  at every Admin is reported without adding a registration retry. (#7440)
+
+- Agent Gateway supports opt-in per-tool `mcp.structuredContentRemovals` field
+  deletion with strict result-copy handling. Complete JSON text copies are rebuilt
+  from filtered structuredContent. Opaque text/media, nonempty metadata and unknown
+  extensions are refused when a plan is active; disabled plans retain prior behavior.
+  This is declared-field filtering, not arbitrary sensitive-value detection or
+  global log redaction. Advertised outputSchema
+  remains unchanged and filtered results must satisfy the supported bounded
+  Draft 2020-12 contract. Filtering/schema failures return HTTP 502 / JSON-RPC
+  `-32024` without an unfiltered fallback; external schema resource loading is denied.
+
+- Agent Gateway remote tools aggregation is opt-in. Its plugin configuration now
+  accepts only the `aggregation` field; blank config and `{}` remain valid.
+  Previously stored arbitrary fields must be removed or migrated before the next
+  save/import, even when only toggling another plugin property. Other plugins are
+  unaffected. An unavailable enabled remote catalog fails the whole MCP entry,
+  including local tools, with HTTP 503 / JSON-RPC `-32023`; no local-only fallback
+  is implicit. Outbound calls use fixed service credentials without Agent identity
+  headers; request context and identity remain inside the gateway.
+
+- Agent Gateway adds opt-in tools-only MCP rules with `trafficType: "mcp"`.
+  Enabling the plugin does not grant MCP access: deployments must supply a trusted
+  `AgentMcpSecurityResolver` and explicitly register and authorize tools. Without
+  a trusted identity adapter, MCP requests are denied with HTTP 401. Existing LLM
+  forwarding and independently configured legacy MCP endpoints remain unchanged.
+- Custom registration retry tasks should call `FailbackRegistryRepository.retry(key)`.
+  The legacy `accept(key)` followed by `remove(key)` remains available for compatibility,
+  but can discard a newer registration failure arriving between those calls.
+- HTTP retry strategies budget the entire sequence separately from each attempt:
+  `(retryTimes + 1) * attemptTimeout + retryTimes * maximumBackoff`.
+  With a 3-second attempt timeout and 3 retries, the `current` strategy has a
+  conservative 72-second ceiling (20-second maximum backoff), fixed delay has
+  an 18-second ceiling (2-second delay), and exponential backoff has a 27-second
+  ceiling (5-second maximum backoff). Actual retry delays may be shorter.
+  Include this envelope when configuring caller and ingress deadlines.
+- For the `current` strategy, exceeding the aggregate budget returns HTTP 504
+  with `Retry sequence took longer than timeout: ...`. Exhausting the retry
+  count returns HTTP 408. The aggregate ceiling now also bounds a source that
+  never completes; it does not replace the per-attempt response timeout.
+- The HTTP client now defaults to a fixed connection pool. Connection acquisition waits up to 3 seconds, and Reactor Netty bounds pending acquisitions to twice the configured maximum connection count. Set `shenyu.httpclient.pool.type=ELASTIC` to retain the previous unbounded behavior.
+- `shenyu.httpclient.responseTimeout` now configures Reactor Netty's response-read
+  deadline (default 3000 ms). It limits gaps between reads throughout the response
+  body, not just the wait for headers. Slow SSE, long-polling and token streams
+  can therefore time out after headers have arrived.
+- A non-positive responseTimeout disables that deadline only. Independently
+  configured read-timeout handlers still apply; use `shenyu.httpclient.readTimeout=0`
+  to disable their deadline as well, and review route, retry and caller deadlines.
+  The client factory now retains its connection-handler configuration, so configured
+  read, write and idle handlers are installed on new connections.
+- Remove the unused `MemorySafeWindowTinyLFUMap` cache implementation.
+- `shenyu-registry-core` no longer transitively provides registry implementations;
+  it depends only on `shenyu-registry-api` and `shenyu-spi`. Applications that
+  depend on `shenyu-registry-core`, or on `shenyu-sdk-core` / `shenyu-sdk-feign`
+  which now sit on `shenyu-registry-api`, must declare the provider matching their
+  configured `registerType` explicitly, for example:
+
+  ```xml
+  <dependency>
+      <groupId>org.apache.shenyu</groupId>
+      <artifactId>shenyu-registry-zookeeper</artifactId>
+      <version>${shenyu.version}</version>
+      <scope>runtime</scope>
+  </dependency>
+  ```
+
+  Without the provider on the classpath, `ShenyuInstanceRegisterRepositoryFactory`
+  fails with an `IllegalArgumentException` naming the missing `shenyu-registry-<type>`
+  artifact and listing the available SPI types, replacing the previous
+  `ExtensionLoader.getJoin` failure that did not identify the missing artifact.
+  `loadRepository(String)` is public API, and `AbstractDiscoveryProcessor#createDiscovery`
+  resolves its repository through it. `shenyu-admin` and
+  `shenyu-spring-boot-starter-registry` re-declare all five providers, so existing
+  users of the compatibility starter are unaffected; Apollo was never part of that
+  aggregate and remains an explicit choice. See `shenyu-registry/README.md` for the
+  provider table and migration steps. (#7578)
+- Admin now enforces the plugin-specific selector and rule grants
+  (`plugin:<name><Selector|Rule>:<add|edit|delete>`) on selector and rule writes.
+  The server previously checked only the global `system:plugin:*` grants and the
+  dashboard used the plugin-specific ones to show buttons. Global grants keep their
+  meaning on the selector and rule endpoints and no SQL migration is required. A
+  role that holds a plugin-specific grant without the matching global grant can now
+  write to that plugin, where its requests were rejected before. Review such roles
+  when upgrading; `db/upgrade/upgrade-guide.md` has a query that lists them. Two
+  requests are stricter than before: deleting an API (`DELETE /api/batch`) also
+  needs the delete grant for the selectors and rules it cleans up, and an update
+  can no longer change the plugin of a selector or move a rule to a selector of
+  another plugin. (#8174)
+
+- The admin now validates the `sticky` section of a divide rule handle when a rule is
+  saved: `onUnavailable` must be exactly `REBIND` or `STRICT`, `maxAgeSeconds` must be
+  positive, `cookieName` must be a non-blank string (an explicit `null` is not accepted
+  as a substitute for omitting it), an enabled configuration needs at least one non-blank
+  `secrets` entry, and a configured deterministic `key` needs a non-blank `name` and,
+  when `type` is present, `HEADER` or `COOKIE`. JSON structure is checked before Gson can
+  coerce values, so a non-object `sticky`, a non-integer lifetime, a non-array secret
+  list or a non-string field is rejected with a `sticky.…` field error. A disabled
+  (`enabled=false`) sticky section is exempt from value validation, because the gateway
+  activation checks ignore it and its values cannot affect a request, so an unrelated
+  field of an already stored rule stays editable; structural type checks still apply.
+  The gateway runtime stays tolerant for values: a configuration persisted before this
+  validation still degrades to plain load balancing instead of failing requests. (#8037)
+
 ## [v2.7.0]- 2024-12-23
 
 ### ✨ New Features

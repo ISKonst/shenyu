@@ -36,6 +36,7 @@ import org.apache.shenyu.common.constant.InstanceTypeConstants;
 import org.apache.shenyu.common.dto.ConfigData;
 import org.apache.shenyu.common.enums.ConfigGroupEnum;
 import org.apache.shenyu.common.exception.ShenyuException;
+import org.apache.shenyu.common.utils.BoundServerPort;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.common.utils.SystemInfoUtils;
 import org.apache.shenyu.common.utils.ThreadUtils;
@@ -50,7 +51,8 @@ import org.apache.shenyu.sync.data.http.config.HttpConfig;
 import org.apache.shenyu.sync.data.http.refresh.DataRefreshFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.web.context.WebServerInitializedEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.util.Assert;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
@@ -60,6 +62,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalInt;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -82,6 +85,8 @@ public class HttpSyncDataService implements SyncDataService {
 
     private final List<String> serverList;
 
+    private final boolean compactDiscoveryPayload;
+
     private final DataRefreshFactory factory;
 
     private final AccessTokenManager accessTokenManager;
@@ -90,8 +95,10 @@ public class HttpSyncDataService implements SyncDataService {
 
     private final ShenyuConfig shenyuConfig;
 
-    @Value("${server.port}")
-    private int port;
+    /**
+     * Port of the application listener. Zero until the server initialization event.
+     */
+    private volatile int boundPort;
 
     public HttpSyncDataService(final HttpConfig httpConfig,
                                final PluginDataSubscriber pluginDataSubscriber,
@@ -103,6 +110,7 @@ public class HttpSyncDataService implements SyncDataService {
                                final List<AiProxyApiKeyDataSubscriber> aiProxyApiKeyDataSubscribers,
                                final AccessTokenManager accessTokenManager,
                                final ShenyuConfig shenyuConfig) {
+        this.compactDiscoveryPayload = httpConfig.isCompactDiscoveryPayload();
         this.accessTokenManager = accessTokenManager;
         this.factory = new DataRefreshFactory(
                 pluginDataSubscriber,
@@ -110,7 +118,8 @@ public class HttpSyncDataService implements SyncDataService {
                 authDataSubscribers,
                 proxySelectorDataSubscribers,
                 discoveryUpstreamDataSubscribers,
-                aiProxyApiKeyDataSubscribers
+                aiProxyApiKeyDataSubscribers,
+                shenyuConfig.getNamespace()
         );
         this.serverList = Lists.newArrayList(Splitter.on(",").split(httpConfig.getUrl()));
         this.okHttpClient = okHttpClient;
@@ -118,9 +127,37 @@ public class HttpSyncDataService implements SyncDataService {
         this.start();
     }
 
+    /**
+     * Record the application listener port. The management server and any port that is not yet bound
+     * are ignored, so long polling does not publish a placeholder.
+     *
+     * @param event web server initialization event
+     */
+    @EventListener
+    public void onWebServerInitialized(final WebServerInitializedEvent event) {
+        if (Objects.isNull(event.getWebServer()) || Objects.isNull(event.getApplicationContext())) {
+            return;
+        }
+        OptionalInt resolved = BoundServerPort.resolve(event.getApplicationContext().getServerNamespace(), event.getWebServer().getPort());
+        if (resolved.isEmpty()) {
+            LOG.debug("Ignore http sync port from namespace {} port {}", event.getApplicationContext().getServerNamespace(), event.getWebServer().getPort());
+            return;
+        }
+        int observed = resolved.getAsInt();
+        if (boundPort == observed) {
+            return;
+        }
+        boundPort = observed;
+        LOG.info("Application server bound on port {}, http sync will report it", observed);
+    }
+
     private void start() {
         // It could be initialized multiple times, so you need to control that.
         if (RUNNING.compareAndSet(false, true)) {
+            // The admin checks the access token, so the token has to be there before the first
+            // fetch. The login is bounded by its own budget and does not block the construction
+            // of the token manager.
+            this.accessTokenManager.login();
             // fetch all group configs.
             this.fetchGroupConfig(ConfigGroupEnum.values());
             int threadSize = serverList.size();
@@ -159,10 +196,12 @@ public class HttpSyncDataService implements SyncDataService {
         String url = server + Constants.SHENYU_ADMIN_PATH_CONFIGS_FETCH + "?" + StringUtils.removeEnd(params.toString(), "&");
         LOG.info("request configs: [{}]", url);
         String json;
-        Request request = new Request.Builder().url(url)
-                .addHeader(Constants.X_ACCESS_TOKEN, this.accessTokenManager.getAccessToken())
-                .get()
-                .build();
+        Request.Builder builder = new Request.Builder().url(url)
+                .addHeader(Constants.X_ACCESS_TOKEN, this.accessTokenManager.getAccessToken());
+        if (compactDiscoveryPayload) {
+            builder.header(Constants.X_SHENYU_DISCOVERY_PAYLOAD, Constants.COMPACT_DISCOVERY_PAYLOAD_V1);
+        }
+        Request request = builder.get().build();
         try (Response response = okHttpClient.newCall(request).execute()) {
             if (!response.isSuccessful()) {
                 String message = String.format("fetch config fail from server[%s], http status code[%s]", url, response.code());
@@ -212,12 +251,15 @@ public class HttpSyncDataService implements SyncDataService {
         }
         params.put("namespaceId", Lists.newArrayList(shenyuConfig.getNamespace()));
         LOG.debug("listener params: [{}]", params);
-        Headers headers = new Headers.Builder()
+        Headers.Builder headerBuilder = new Headers.Builder()
                 .add(Constants.X_ACCESS_TOKEN, this.accessTokenManager.getAccessToken())
                 .add("Content-Type", "application/x-www-form-urlencoded")
-                .add("X-Real-PORT", port + "")
-                .add(InstanceTypeConstants.BOOTSTRAP_INSTANCE_INFO, SystemInfoUtils.getSystemInfo())
-                .build();
+                .add(InstanceTypeConstants.BOOTSTRAP_INSTANCE_INFO, SystemInfoUtils.getSystemInfo());
+        int port = boundPort;
+        if (port > 0) {
+            headerBuilder.add("X-Real-PORT", String.valueOf(port));
+        }
+        Headers headers = headerBuilder.build();
         String listenerUrl = server + Constants.SHENYU_ADMIN_PATH_CONFIGS_LISTENER;
         String uri = UriComponentsBuilder.fromHttpUrl(listenerUrl).queryParams(params).build(true).toUriString();
         Request request = new Request.Builder()
@@ -236,12 +278,15 @@ public class HttpSyncDataService implements SyncDataService {
             Assert.notNull(responseBody, "Resolve response body failed.");
             String json = responseBody.string();
             LOG.info("listener result: [{}]", json);
-            JsonObject responseFromServer = GsonUtils.getGson().fromJson(json, JsonObject.class);
-            JsonElement element = responseFromServer.get("data");
-            if (element.isJsonNull()) {
+            JsonElement responseFromServer = GsonUtils.getGson().fromJson(json, JsonElement.class);
+            if (Objects.isNull(responseFromServer) || responseFromServer.isJsonNull()) {
                 return;
             }
-            groupJson = responseFromServer.getAsJsonArray("data");
+            JsonElement element = responseFromServer.getAsJsonObject().get("data");
+            if (Objects.isNull(element) || element.isJsonNull()) {
+                return;
+            }
+            groupJson = element.getAsJsonArray();
         } catch (IOException e) {
             String message = String.format("listener configs fail, server:[%s], %s", server, e.getMessage());
             throw new ShenyuException(message, e);
@@ -281,6 +326,7 @@ public class HttpSyncDataService implements SyncDataService {
                     try {
                         //do long polling.
                         doLongPolling(server);
+                        break;
                     } catch (Exception e) {
                         // print warnning LOG.
                         if (time < retryTimes) {

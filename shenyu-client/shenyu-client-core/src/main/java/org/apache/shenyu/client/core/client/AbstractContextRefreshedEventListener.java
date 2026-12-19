@@ -17,7 +17,6 @@
 
 package org.apache.shenyu.client.core.client;
 
-import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -103,8 +102,6 @@ public abstract class AbstractContextRefreshedEventListener<T, A extends Annotat
 
     private ApplicationContext context;
 
-    private final Boolean isDiscoveryLocalMode;
-    
     /**
      * multiple namespace support.
      */
@@ -139,7 +136,6 @@ public abstract class AbstractContextRefreshedEventListener<T, A extends Annotat
         this.ipAndPort = props.getProperty(ShenyuClientConstants.IP_PORT);
         this.host = props.getProperty(ShenyuClientConstants.HOST);
         this.port = props.getProperty(ShenyuClientConstants.PORT);
-        this.isDiscoveryLocalMode = Boolean.valueOf(props.getProperty(ShenyuClientConstants.DISCOVERY_LOCAL_MODE_KEY));
         publisher.start(shenyuClientRegisterRepository);
     }
 
@@ -150,16 +146,69 @@ public abstract class AbstractContextRefreshedEventListener<T, A extends Annotat
         if (MapUtils.isEmpty(beans)) {
             return;
         }
-        if (!registered.compareAndSet(false, true)) {
+        if (!markRegistered()) {
             return;
         }
-        if (isDiscoveryLocalMode) {
+        if (isDiscoveryLocalMode(context)) {
             List<String> namespaceIds = this.getNamespace();
-            namespaceIds.forEach(namespaceId -> publisher.publishEvent(buildURIRegisterDTO(context, beans, namespaceId)));
+            namespaceIds.forEach(namespaceId -> {
+                URIRegisterDTO uriRegisterDTO = buildURIRegisterDTO(context, beans, namespaceId);
+                if (Objects.nonNull(uriRegisterDTO)) {
+                    publisher.publishEvent(uriRegisterDTO);
+                }
+            });
         }
         beans.forEach(this::handle);
         Map<String, Object> apiModules = context.getBeansWithAnnotation(ApiModule.class);
         apiModules.forEach((k, v) -> handleApiDoc(v, beans));
+    }
+
+    /**
+     * Check whether the client runs in local discovery mode.
+     *
+     * <p>In registry discovery modes (e.g. nacos), upstream instances are sourced
+     * from the registry, so local URI registration must be skipped to avoid
+     * dual upstream registration for the same selector.
+     *
+     * <p>The flag is deliberately resolved from the environment of the context that
+     * fired {@link org.springframework.context.event.ContextRefreshedEvent} instead of
+     * reusing the pre-computed {@code discoveryLocalMode} flag the starters store into
+     * the client props: a child context may publish the refresh event with a different
+     * environment, and the registration decision must follow the context the event
+     * belongs to. The single source of truth remains the shared
+     * {@code shenyu.discovery.type} property that both the starters and this listener read.
+     *
+     * @param context the spring application context
+     * @return true if {@code shenyu.discovery.type} is local (the default)
+     */
+    protected boolean isDiscoveryLocalMode(final ApplicationContext context) {
+        String discoveryMode = context.getEnvironment()
+                .getProperty("shenyu.discovery.type", ShenyuClientConstants.DISCOVERY_LOCAL_MODE);
+        return ShenyuClientConstants.DISCOVERY_LOCAL_MODE.equals(discoveryMode);
+    }
+
+    /**
+     * Publish the URI register DTO built by
+     * {@link #buildURIRegisterDTO(ApplicationContext, Map, String)} with an empty bean map,
+     * but only when the discovery mode is local. In registry discovery modes the upstream
+     * instances come from the registry watcher, so the URI payload must not be published.
+     *
+     * <p>This is the single place enforcing that invariant for full-mode (isFull)
+     * registrations; subclasses must not inline the check.
+     *
+     * @param context the spring application context that fired the event
+     * @param namespaceId the namespace to register the URI for
+     */
+    protected void publishUriRegisterIfDiscoveryLocal(final ApplicationContext context, final String namespaceId) {
+        if (!isDiscoveryLocalMode(context)) {
+            LOG.debug("URI registration skipped for namespaceId {}: discovery type is not local,"
+                    + " upstream instances are sourced from the registry", namespaceId);
+            return;
+        }
+        URIRegisterDTO uriRegisterDTO = buildURIRegisterDTO(context, Collections.emptyMap(), namespaceId);
+        if (Objects.nonNull(uriRegisterDTO)) {
+            publisher.publishEvent(uriRegisterDTO);
+        }
     }
 
     private void handleApiDoc(final Object bean, final Map<String, T> beans) {
@@ -194,10 +243,7 @@ public abstract class AbstractContextRefreshedEventListener<T, A extends Annotat
             return Collections.emptyList();
         }
         Class<?> clazz = AopUtils.isAopProxy(bean) ? AopUtils.getTargetClass(bean) : bean.getClass();
-        String superPath = buildApiSuperPath(clazz, AnnotatedElementUtils.findMergedAnnotation(clazz, getAnnotationType()));
-        if (superPath.contains("*")) {
-            superPath = superPath.substring(0, superPath.lastIndexOf("/"));
-        }
+        List<String> superPaths = buildApiSuperPaths(clazz, AnnotatedElementUtils.findMergedAnnotation(clazz, getAnnotationType()));
         Annotation annotation = AnnotatedElementUtils.findMergedAnnotation(clazz, getAnnotationType());
         if (Objects.isNull(annotation)) {
             return Lists.newArrayList();
@@ -209,33 +255,51 @@ public abstract class AbstractContextRefreshedEventListener<T, A extends Annotat
         String contextPath = getContextPath();
         String[] value0 = sextet.getValue0();
         List<ApiDocRegisterDTO> list = Lists.newArrayList();
-        for (String value : value0) {
-            String apiPath = pathJoin(contextPath, superPath, value);
-            ApiHttpMethodEnum[] value3 = sextet.getValue3();
-            for (ApiHttpMethodEnum apiHttpMethodEnum : value3) {
-                String documentJson = buildDocumentJson(pairs.getRight(), apiPath, method);
-                String extJson = buildExtJson(method);
-                ApiDocRegisterDTO build = ApiDocRegisterDTO.builder()
-                        .consume(sextet.getValue1())
-                        .produce(sextet.getValue2())
-                        .httpMethod(apiHttpMethodEnum.getValue())
-                        .contextPath(contextPath)
-                        .ext(extJson)
-                        .document(documentJson)
-                        .rpcType(sextet.getValue4().getName())
-                        .version(sextet.getValue5())
-                        .apiDesc(pairs.getLeft())
-                        .tags(pairs.getRight())
-                        .apiPath(apiPath)
-                        .apiSource(ApiSourceEnum.ANNOTATION_GENERATION.getValue())
-                        .state(ApiStateEnum.UNPUBLISHED.getState())
-                        .apiOwner("admin")
-                        .eventType(EventType.REGISTER)
-                        .build();
-                list.add(build);
+        for (String rawPath : superPaths) {
+            String superPath = dropWildcardSegment(rawPath);
+            for (String value : value0) {
+                String apiPath = pathJoin(contextPath, superPath, value);
+                ApiHttpMethodEnum[] value3 = sextet.getValue3();
+                for (ApiHttpMethodEnum apiHttpMethodEnum : value3) {
+                    String documentJson = buildDocumentJson(pairs.getRight(), apiPath, method, sextet.getValue4());
+                    String extJson = buildExtJson(method);
+                    ApiDocRegisterDTO build = ApiDocRegisterDTO.builder()
+                            .consume(sextet.getValue1())
+                            .produce(sextet.getValue2())
+                            .httpMethod(apiHttpMethodEnum.getValue())
+                            .contextPath(contextPath)
+                            .ext(extJson)
+                            .document(documentJson)
+                            .rpcType(sextet.getValue4().getName())
+                            .version(sextet.getValue5())
+                            .apiDesc(pairs.getLeft())
+                            .tags(pairs.getRight())
+                            .apiPath(apiPath)
+                            .apiSource(ApiSourceEnum.ANNOTATION_GENERATION.getValue())
+                            .state(ApiStateEnum.UNPUBLISHED.getState())
+                            .apiOwner("admin")
+                            .eventType(EventType.REGISTER)
+                            .build();
+                    list.add(build);
+                }
             }
         }
         return list;
+    }
+
+    /**
+     * Removes the wildcard segment from the path of a class, so that the path of the method joins the part before it.
+     * A path that is a wildcard only, as {@code **}, has no separator, and nothing is left of it.
+     *
+     * @param path the path of the class
+     * @return the path without its wildcard segment, or an empty string when the path is a wildcard only
+     */
+    private String dropWildcardSegment(final String path) {
+        if (!path.contains("*")) {
+            return path;
+        }
+        int separator = path.lastIndexOf(PATH_SEPARATOR);
+        return separator < 0 ? "" : path.substring(0, separator);
     }
 
     private String buildExtJson(final Method method) {
@@ -258,15 +322,8 @@ public abstract class AbstractContextRefreshedEventListener<T, A extends Annotat
         return ext;
     }
 
-    private String buildDocumentJson(final List<String> tags, final String path, final Method method) {
-        Map<String, Object> documentMap = ImmutableMap.<String, Object>builder()
-                .put("tags", tags)
-                .put("operationId", path)
-                .put("parameters", OpenApiUtils.generateDocumentParameters(path, method))
-                .put("responses", OpenApiUtils.generateDocumentResponse(path))
-                .put("responseType", Collections.singletonList(OpenApiUtils.parseReturnType(method)))
-                .build();
-        return GsonUtils.getInstance().toJson(documentMap);
+    private String buildDocumentJson(final List<String> tags, final String path, final Method method, final RpcTypeEnum rpcTypeEnum) {
+        return OpenApiUtils.buildDocumentJson(tags, path, method, rpcTypeEnum);
     }
 
     protected abstract Sextet<String[], String, String, ApiHttpMethodEnum[], RpcTypeEnum, String> buildApiDocSextet(Method method, Annotation annotation, Map<String, T> beans);
@@ -305,6 +362,11 @@ public abstract class AbstractContextRefreshedEventListener<T, A extends Annotat
 
     protected abstract String buildApiSuperPath(Class<?> clazz,
                                                 @Nullable A beanShenyuClient);
+
+    protected List<String> buildApiSuperPaths(final Class<?> clazz,
+                                              @Nullable final A beanShenyuClient) {
+        return Collections.singletonList(buildApiSuperPath(clazz, beanShenyuClient));
+    }
 
     protected void handleClass(final Class<?> clazz,
                                final T bean,
@@ -370,6 +432,15 @@ public abstract class AbstractContextRefreshedEventListener<T, A extends Annotat
      */
     public ShenyuClientRegisterEventPublisher getPublisher() {
         return publisher;
+    }
+
+    /**
+     * Mark the listener as registered once.
+     *
+     * @return true when this invocation acquires the registration gate
+     */
+    protected boolean markRegistered() {
+        return registered.compareAndSet(false, true);
     }
 
     /**

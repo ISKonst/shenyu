@@ -58,6 +58,11 @@ public enum ShenyuResultEnum {
     RUN_OUT_OF_TOKENS(429, "You have reach your tokens limit, please try again later!"),
     
     /**
+     * Rate limiter backend unavailable shenyu result enum.
+     */
+    RATE_LIMITER_BACKEND_UNAVAILABLE(503, "Rate limiter backend is unavailable, please try again later!"),
+
+    /**
      * Hystrix plugin fallback, due to a circuit break.
      */
     HYSTRIX_PLUGIN_FALLBACK(429, "HystrixPlugin fallback success, please check your service status!"),
@@ -111,11 +116,6 @@ public enum ShenyuResultEnum {
      * Grpc client resultenum.
      */
     GRPC_CLIENT_NULL(436, "Grpc client is null, please check the context path!"),
-    
-    /**
-     * Motan have body param shenyu result enum.
-     */
-    MOTAN_HAVE_BODY_PARAM(437, "Motan must have body param, please enter the JSON format in the body!"),
     
     /**
      * full selector type enum.

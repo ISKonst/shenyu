@@ -20,7 +20,7 @@
     <parent>
         <groupId>org.apache.shenyu</groupId>
         <artifactId>shenyu</artifactId>
-        <version>2.7.1-SNAPSHOT</version>
+        <version>2.7.3-SNAPSHOT</version>
     </parent>
     <modelVersion>4.0.0</modelVersion>
     <artifactId>shenyu-bootstrap</artifactId>
@@ -72,14 +72,6 @@
         </dependency>
         <!-- shenyu ratelimiter plugin end-->
 
-        <!-- shenyu hystrix plugin start-->
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-plugin-hystrix</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <!-- shenyu hystrix plugin end-->
-
         <!-- shenyu resilience4j plugin start-->
         <dependency>
             <groupId>org.apache.shenyu</groupId>
@@ -103,6 +95,14 @@
             <version>${project.version}</version>
         </dependency>
         <!-- shenyu redirect plugin end-->
+
+        <!-- shenyu shadow plugin start-->
+        <dependency>
+            <groupId>org.apache.shenyu</groupId>
+            <artifactId>shenyu-spring-boot-starter-plugin-shadow</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!-- shenyu shadow plugin end-->
 
         <!-- shenyu redirect plugin start-->
         <dependency>
@@ -152,14 +152,6 @@
         </dependency>
         <!--shenyu jwt end-->
 
-        <!--shenyu casdoor plugin start-->
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-plugin-casdoor</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <!--shenyu auth plugin end-->
-
         <!-- shenyu modify response plugin start-->
         <dependency>
             <groupId>org.apache.shenyu</groupId>
@@ -200,6 +192,14 @@
         </dependency>
         <!--shenyu metrics plugin end-->
 
+        <!--shenyu tracing plugin start-->
+        <dependency>
+            <groupId>org.apache.shenyu</groupId>
+            <artifactId>shenyu-spring-boot-starter-plugin-tracing</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--shenyu tracing plugin end-->
+
         <!--shenyu cache plugin start-->
         <dependency>
             <groupId>org.apache.shenyu</groupId>
@@ -217,20 +217,6 @@
         </dependency>
         <!--shenyu grpc plugin end-->
 
-        <!--shenyu tars plugin start-->
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-plugin-tars</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-
-        <dependency>
-            <groupId>com.tencent.tars</groupId>
-            <artifactId>tars-client</artifactId>
-            <version>1.7.2</version>
-        </dependency>
-        <!--shenyu tars plugin end-->
-
         <!--Tcp Plugin Start-->
         <dependency>
             <groupId>org.apache.shenyu</groupId>
@@ -246,7 +232,7 @@
             <version>${project.version}</version>
         </dependency>
         <!--Ai proxy Plugin end-->
-        
+
         <!--Ai prompt Plugin Start-->
         <dependency>
             <groupId>org.apache.shenyu</groupId>
@@ -262,6 +248,22 @@
             <version>${project.version}</version>
         </dependency>
         <!--Ai token limiter Plugin end-->
+
+        <!--Sensitive word Plugin Start-->
+        <dependency>
+            <groupId>org.apache.shenyu</groupId>
+            <artifactId>shenyu-spring-boot-starter-plugin-ai-sensitive-word</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--Sensitive word Plugin end-->
+
+        <!--Pii detection Plugin Start-->
+        <dependency>
+            <groupId>org.apache.shenyu</groupId>
+            <artifactId>shenyu-spring-boot-starter-plugin-ai-pii</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--Pii detection Plugin end-->
 
         <!--Ai request transformer Plugin Start-->
         <dependency>
@@ -279,6 +281,14 @@
         </dependency>
         <!--Ai response transformer Plugin end-->
 
+        <!--Agent gateway Plugin Start-->
+        <dependency>
+            <groupId>org.apache.shenyu</groupId>
+            <artifactId>shenyu-spring-boot-starter-plugin-agent-gateway</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--Agent gateway Plugin end-->
+
         <!--Mcp Server Plugin Start-->
         <dependency>
             <groupId>org.apache.shenyu</groupId>
@@ -286,51 +296,6 @@
             <version>${project.version}</version>
         </dependency>
         <!--Mcp Server Plugin end-->
-
-        <!--shenyu sofa plugin start-->
-        <dependency>
-            <groupId>com.alipay.sofa</groupId>
-            <artifactId>sofa-rpc-all</artifactId>
-            <exclusions>
-                <exclusion>
-                    <groupId>net.jcip</groupId>
-                    <artifactId>jcip-annotations</artifactId>
-                </exclusion>
-                <exclusion>
-                    <groupId>io.grpc</groupId>
-                    <artifactId>grpc-core</artifactId>
-                </exclusion>
-                <exclusion>
-                    <artifactId>commons-io</artifactId>
-                    <groupId>commons-io</groupId>
-                </exclusion>
-                <exclusion>
-                    <artifactId>okio</artifactId>
-                    <groupId>com.squareup.okio</groupId>
-                </exclusion>
-                <exclusion>
-                    <artifactId>sofa-common-tools</artifactId>
-                    <groupId>com.alipay.sofa.common</groupId>
-                </exclusion>
-            </exclusions>
-        </dependency>
-        <dependency>
-            <groupId>com.alipay.sofa.common</groupId>
-            <artifactId>sofa-common-tools</artifactId>
-            <version>${sofa-common-tools.version}</version>
-            <exclusions>
-                <exclusion>
-                    <artifactId>guava</artifactId>
-                    <groupId>com.google.guava</groupId>
-                </exclusion>
-            </exclusions>
-        </dependency>
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-plugin-sofa</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <!--shenyu sofa plugin end-->
 
         <dependency>
             <groupId>com.alibaba.cloud</groupId>
@@ -417,51 +382,17 @@
         <!-- Dubbo zookeeper registry dependency end -->
         <!-- shenyu  apache dubbo plugin end-->
 
-        <!--shenyu motan plugin start-->
-        <!--If you plan to use the motan plugin and want to use the hessian serialization,
-        please check the sofa plugin related dependencies.In particular, the reliance on sofa-hessian should be excluded.
-        Because sofa-hessian and caucho-hessian can cause class loading conflicts and cause some unexpected problems-->
-        <dependency>
-            <groupId>com.weibo</groupId>
-            <artifactId>motan-core</artifactId>
-            <version>${motan.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>com.weibo</groupId>
-            <artifactId>motan-transport-netty4</artifactId>
-            <version>${motan.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>com.weibo</groupId>
-            <artifactId>motan-registry-zookeeper</artifactId>
-            <version>${motan.version}</version>
-            <exclusions>
-                <exclusion>
-                    <groupId>log4j</groupId>
-                    <artifactId>log4j</artifactId>
-                </exclusion>
-                <exclusion>
-                    <groupId>org.slf4j</groupId>
-                    <artifactId>slf4j-log4j12</artifactId>
-                </exclusion>
-            </exclusions>
-        </dependency>
-        <dependency>
-            <groupId>com.weibo</groupId>
-            <artifactId>motan-springsupport</artifactId>
-            <version>${motan.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-plugin-motan</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <!--shenyu motan plugin end-->
-
         <!--shenyu data sync start use zookeeper-->
         <dependency>
             <groupId>org.apache.shenyu</groupId>
             <artifactId>shenyu-spring-boot-starter-sync-data-zookeeper</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <!-- Opt-in standalone file configuration. -->
+        <dependency>
+            <groupId>org.apache.shenyu</groupId>
+            <artifactId>shenyu-spring-boot-starter-sync-data-file</artifactId>
             <version>${project.version}</version>
         </dependency>
 
@@ -504,20 +435,7 @@
         </dependency>
         <!--shenyu debug plugin end-->
 
-        <!--shenyu data sync start use consul-->
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-sync-data-consul</artifactId>
-            <version>${project.version}</version>
-        </dependency>
         <!--shenyu registry start-->
-
-        <!--shenyu data sync start use polaris-->
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-sync-data-polaris</artifactId>
-            <version>${project.version}</version>
-        </dependency>
 
         <!--shenyu instance start-->
 
@@ -539,14 +457,6 @@
         </dependency>
         <!--shenyu logging-kafka plugin end-->
 
-        <!--shenyu logging-rabbitmq plugin start-->
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-plugin-logging-rabbitmq</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <!--shenyu logging-rabbitmq plugin end-->
-
         <!--shenyu logging-elasticsearch plugin start-->
         <dependency>
             <groupId>org.apache.shenyu</groupId>
@@ -555,46 +465,9 @@
         </dependency>
         <!--shenyu logging-elasticsearch plugin end-->
 
-        <!-- shenyu logging-aliyunsls plugin start -->
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-plugin-logging-aliyun-sls</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <!-- shenyu logging-aliyunsls plugin end -->
-
-        <!-- shenyu logging-pulsar plugin start -->
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-plugin-logging-pulsar</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <!-- shenyu logging-pulsar plugin end -->
-
-        <!-- shenyu logging-tencentcls plugin start -->
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-plugin-logging-tencent-cls</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <!-- shenyu logging-tencentcls plugin end -->
-
-        <!-- shenyu logging-huaweilts plugin start -->
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-plugin-logging-huawei-lts</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <!-- shenyu logging-huaweilts plugin end -->
 
 
-        <!-- shenyu logging-clickhouse plugin start -->
-        <dependency>
-            <groupId>org.apache.shenyu</groupId>
-            <artifactId>shenyu-spring-boot-starter-plugin-logging-clickhouse</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <!-- shenyu logging-clickhouse plugin end -->
+
 
         <!-- shenyu kubernetes controller starter -->
 <!--        <dependency>-->
@@ -636,18 +509,22 @@
     </profiles>
     <build>
         <finalName>shenyu-bootstrap</finalName>
+        <testResources>
+            <testResource>
+                <directory>src/test/resources</directory>
+            </testResource>
+            <testResource>
+                <directory>src/main/resources</directory>
+                <includes>
+                    <include>application.yml</include>
+                </includes>
+            </testResource>
+        </testResources>
         <plugins>
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
                 <version>${spring-boot.version}</version>
-            </plugin>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-surefire-plugin</artifactId>
-                <configuration>
-                    <skip>true</skip>
-                </configuration>
             </plugin>
         </plugins>
     </build>

@@ -21,6 +21,38 @@ package org.apache.shenyu.plugin.metrics.constant;
  * The Label names.
  */
 public final class LabelNames {
+
+    public static final String AGENT_REQUESTS_TOTAL = "shenyu_agent_requests_total";
+
+    public static final String AGENT_REQUEST_LATENCY = "shenyu_agent_request_latency_millis";
+
+    public static final String AGENT_REQUESTS_INFLIGHT = "shenyu_agent_requests_inflight";
+
+    public static final String AGENT_AI_ATTEMPTS_TOTAL = "shenyu_agent_ai_attempts_total";
+
+    public static final String AGENT_AI_ATTEMPT_LATENCY = "shenyu_agent_ai_attempt_latency_millis";
+
+    public static final String AGENT_CATALOG_OBSERVATIONS_TOTAL = "shenyu_agent_catalog_observations_total";
+
+    public static final String AUTHENTICATION_REJECTIONS_TOTAL = "shenyu_authentication_rejections_total";
+
+    /** Records accepted at the logging queue admission boundary, not backend deliveries. */
+    public static final String LOGGING_QUEUE_ACCEPTED_TOTAL = "shenyu_logging_queue_accepted_total";
+
+    /** Records rejected at the logging queue admission boundary, not backend failures. */
+    public static final String LOGGING_QUEUE_DROPPED_TOTAL = "shenyu_logging_queue_dropped_total";
+
+    /** Queued records, aggregated by collector implementation and queue mode. */
+    public static final String LOGGING_QUEUE_SIZE = "shenyu_logging_queue_size";
+
+    /** Effective admission capacity, aggregated by collector implementation and queue mode. */
+    public static final String LOGGING_QUEUE_CAPACITY = "shenyu_logging_queue_capacity";
+
+    /** Completed authenticated, parsed MCP logical calls, labelled only by outcome. */
+    public static final String AGENT_MCP_CALLS_TOTAL = "shenyu_agent_mcp_calls_total";
+
+    /** Time from validated MCP call parsing through terminal response writing. */
+    public static final String AGENT_MCP_CALL_LATENCY = "shenyu_agent_mcp_call_latency_millis";
     
     /**
      * The constant REQUEST_TOTAL.
@@ -71,4 +103,25 @@ public final class LabelNames {
      * The constant HYSTRIX_REQUEST_CIRCUITBREAKER_TOTAL.
      */
     public static final String HYSTRIX_REQUEST_CIRCUITBREAKER_TOTAL = "shenyu_hystrix_request_circuitbreaker_total";
+
+    /** Active gateway requests currently executing in the web handler. */
+    public static final String GATEWAY_REQUESTS_INFLIGHT = "shenyu_gateway_requests_inflight";
+
+    /** Active long-lived gateway streams grouped by bounded protocol label (sse, websocket). */
+    public static final String GATEWAY_STREAMS_ACTIVE = "shenyu_gateway_streams_active";
+
+    /** Gateway draining state (0 = serving, 1 = draining). */
+    public static final String GATEWAY_DRAINING = "shenyu_gateway_draining";
+
+    /** Active worker threads in the gateway data-plane thread pool. */
+    public static final String GATEWAY_THREADPOOL_ACTIVE_THREADS = "shenyu_gateway_threadpool_active_threads";
+
+    /** Configured maximum worker threads in the gateway data-plane thread pool. */
+    public static final String GATEWAY_THREADPOOL_MAX_THREADS = "shenyu_gateway_threadpool_max_threads";
+
+    /** Queued task backlog in the gateway data-plane thread pool. */
+    public static final String GATEWAY_THREADPOOL_QUEUE_SIZE = "shenyu_gateway_threadpool_queue_size";
+
+    /** Cumulative rejected executions in the gateway data-plane thread pool. */
+    public static final String GATEWAY_THREADPOOL_REJECTED_TOTAL = "shenyu_gateway_threadpool_rejected_total";
 }

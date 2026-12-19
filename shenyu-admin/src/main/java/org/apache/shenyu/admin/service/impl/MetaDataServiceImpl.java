@@ -20,6 +20,7 @@ package org.apache.shenyu.admin.service.impl;
 import com.google.common.collect.Sets;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.shenyu.admin.aspect.annotation.Pageable;
 import org.apache.shenyu.admin.listener.DataChangedEvent;
 import org.apache.shenyu.admin.mapper.MetaDataMapper;
@@ -42,6 +43,7 @@ import org.apache.shenyu.common.enums.DataEventTypeEnum;
 import org.apache.shenyu.common.utils.ListUtil;
 import org.apache.shenyu.common.utils.UUIDUtils;
 import org.apache.shenyu.register.common.dto.MetaDataRegisterDTO;
+import org.apache.shiro.SecurityUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -65,6 +67,10 @@ import java.util.stream.Collectors;
 public class MetaDataServiceImpl implements MetaDataService {
 
     private static final Logger LOG = LoggerFactory.getLogger(MetaDataServiceImpl.class);
+
+    private static final String CREATE_PERMISSION = "system:meta:add";
+
+    private static final String UPDATE_PERMISSION = "system:meta:edit";
 
     private final MetaDataMapper metaDataMapper;
 
@@ -93,6 +99,8 @@ public class MetaDataServiceImpl implements MetaDataService {
             eventType = DataEventTypeEnum.CREATE;
         } else {
             metaDataDO.setId(exist.getId());
+            // the update sql keeps the stored enabled status, so the event must carry it too
+            metaDataDO.setEnabled(exist.getEnabled());
             metaDataMapper.update(metaDataDO);
             eventType = DataEventTypeEnum.UPDATE;
         }
@@ -104,10 +112,17 @@ public class MetaDataServiceImpl implements MetaDataService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public String createOrUpdate(final MetaDataDTO metaDataDTO) {
-        return StringUtils.isBlank(metaDataDTO.getId()) ? this.create(metaDataDTO) : this.update(metaDataDTO);
+        final boolean create = StringUtils.isBlank(metaDataDTO.getId());
+        SecurityUtils.getSubject().checkPermission(create ? CREATE_PERMISSION : UPDATE_PERMISSION);
+        if (create) {
+            create(metaDataDTO);
+            return ShenyuResultMessage.CREATE_SUCCESS;
+        }
+        return update(metaDataDTO);
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public int deleteByIdsAndNamespaceId(final List<String> ids, final String namespaceId) {
         List<MetaDataDO> deletedMetaData = metaDataMapper.selectByIdListAndNamespaceId(ids, namespaceId);
         if (CollectionUtils.isEmpty(deletedMetaData)) {
@@ -121,6 +136,7 @@ public class MetaDataServiceImpl implements MetaDataService {
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public String enabledByIdsAndNamespaceId(final List<String> ids, final Boolean enabled, final String namespaceId) {
         List<MetaDataDO> metaDataDoList = metaDataMapper.selectByIdListAndNamespaceId(ids, namespaceId);
         if (CollectionUtils.isEmpty(metaDataDoList)) {
@@ -129,7 +145,7 @@ public class MetaDataServiceImpl implements MetaDataService {
         for (MetaDataDO metaDataDO : metaDataDoList) {
             metaDataDO.setEnabled(enabled);
         }
-        if (metaDataMapper.updateEnableBatch(ids, enabled) > 0) {
+        if (metaDataMapper.updateEnableBatch(ListUtil.map(metaDataDoList, MetaDataDO::getId), enabled) > 0) {
             publisher.onEnabled(metaDataDoList);
         }
         return StringUtils.EMPTY;
@@ -184,6 +200,11 @@ public class MetaDataServiceImpl implements MetaDataService {
     }
 
     @Override
+    public List<MetaData> listAllByNamespaceId(final String namespaceId) {
+        return ListUtil.map(metaDataMapper.findAllByNamespaceId(namespaceId), MetaDataTransfer.INSTANCE::mapToData);
+    }
+
+    @Override
     public List<MetaDataVO> listAllData() {
         return ListUtil.map(metaDataMapper.selectAll(), MetaDataTransfer.INSTANCE::mapToVO);
     }
@@ -215,26 +236,29 @@ public class MetaDataServiceImpl implements MetaDataService {
         if (CollectionUtils.isEmpty(metaDataList)) {
             return ConfigImportResult.success();
         }
-        Set<String> existMetadataPathSet = Optional
+        Set<Pair<String, String>> existMetadataPathSet = Optional
                 .of(listAll()
                         .stream()
                         .filter(Objects::nonNull)
-                        .map(MetaData::getPath)
+                        .map(metaData -> Pair.of(metaData.getNamespaceId(), metaData.getPath()))
                         .collect(Collectors.toSet()))
                 .orElseGet(Sets::newHashSet);
         StringBuilder errorMsgBuilder = new StringBuilder();
         int successCount = 0;
         for (MetaDataDTO metaDataDTO : metaDataList) {
             String metaDataPath = metaDataDTO.getPath();
-            if (existMetadataPathSet.contains(metaDataPath)) {
+            Pair<String, String> namespacePathKey = Pair.of(metaDataDTO.getNamespaceId(), metaDataPath);
+            if (existMetadataPathSet.contains(namespacePathKey)) {
                 LOG.info("import metadata path: {} already exists", metaDataPath);
                 errorMsgBuilder
                         .append(metaDataPath)
                         .append(",");
                 continue;
             }
-            create(metaDataDTO);
-            successCount++;
+            if (create(metaDataDTO) > 0) {
+                existMetadataPathSet.add(namespacePathKey);
+                successCount++;
+            }
         }
         this.syncData();
         if (StringUtils.isNotEmpty(errorMsgBuilder)) {
@@ -269,8 +293,10 @@ public class MetaDataServiceImpl implements MetaDataService {
                 continue;
             }
             metaDataDTO.setNamespaceId(namespace);
-            create(metaDataDTO);
-            successCount++;
+            if (create(metaDataDTO) > 0) {
+                existMetadataPathSet.add(metaDataPath);
+                successCount++;
+            }
         }
         if (StringUtils.isNotEmpty(errorMsgBuilder)) {
             errorMsgBuilder.setLength(errorMsgBuilder.length() - 1);
@@ -279,7 +305,7 @@ public class MetaDataServiceImpl implements MetaDataService {
         return ConfigImportResult.success(successCount);
     }
     
-    private String create(final MetaDataDTO metaDataDTO) {
+    private int create(final MetaDataDTO metaDataDTO) {
         Assert.isNull(metaDataMapper.pathExisted(metaDataDTO.getPath(), metaDataDTO.getNamespaceId()), AdminConstants.DATA_PATH_IS_EXIST);
         MetaDataDO metaDataDO = MetaDataTransfer.INSTANCE.mapToEntity(metaDataDTO);
         metaDataDO.setId(UUIDUtils.getInstance().generateShortUuid());
@@ -287,40 +313,58 @@ public class MetaDataServiceImpl implements MetaDataService {
         Timestamp currentTime = new Timestamp(System.currentTimeMillis());
         metaDataDO.setDateCreated(currentTime);
         metaDataDO.setDateUpdated(currentTime);
-        if (metaDataMapper.insert(metaDataDO) > 0) {
+        final int inserted = metaDataMapper.insert(metaDataDO);
+        if (inserted > 0) {
             publisher.onCreated(metaDataDO);
         }
 
         // publish MetaData's create event
         eventPublisher.publishEvent(new DataChangedEvent(ConfigGroupEnum.META_DATA, DataEventTypeEnum.CREATE,
                 Collections.singletonList(MetaDataTransfer.INSTANCE.mapToData(metaDataDO))));
-        return ShenyuResultMessage.CREATE_SUCCESS;
+        return inserted;
     }
 
     private String update(final MetaDataDTO metaDataDTO) {
-        Assert.isNull(metaDataMapper.pathExistedExclude(metaDataDTO.getPath(), Collections.singletonList(metaDataDTO.getId())), AdminConstants.DATA_PATH_IS_EXIST);
+        Assert.isNull(metaDataMapper.pathExistedExclude(metaDataDTO.getPath(), metaDataDTO.getNamespaceId(),
+                Collections.singletonList(metaDataDTO.getId())), AdminConstants.DATA_PATH_IS_EXIST);
         MetaDataDO metaDataDO = MetaDataTransfer.INSTANCE.mapToEntity(metaDataDTO);
         Optional.ofNullable(metaDataMapper.selectById(metaDataDTO.getId()))
                 .ifPresent(e -> metaDataDTO.setEnabled(e.getEnabled()));
         metaDataDO.setPathDesc(Optional.ofNullable(metaDataDO.getPathDesc()).orElse(""));
         final MetaDataDO before = metaDataMapper.selectById(metaDataDO.getId());
+        final List<MetaData> changedMetaData = new LinkedList<>();
         if (metaDataMapper.update(metaDataDO) > 0) {
             publisher.onUpdated(metaDataDO, before);
+            // the path-based config centers store each record under its path; when the
+            // path changed the old node must be deleted or it keeps serving stale data
+            if (Objects.nonNull(before) && !Objects.equals(before.getPath(), metaDataDO.getPath())) {
+                final MetaData removed = MetaDataTransfer.INSTANCE.mapToData(metaDataDTO);
+                removed.setId(before.getId());
+                removed.setPath(before.getPath());
+                eventPublisher.publishEvent(new DataChangedEvent(ConfigGroupEnum.META_DATA,
+                        DataEventTypeEnum.DELETE, Collections.singletonList(removed)));
+            }
+            changedMetaData.add(MetaDataTransfer.INSTANCE.mapToData(metaDataDTO));
             // update other rpc_ext for the same service
             final List<MetaDataDO> befores = Optional.ofNullable(metaDataMapper.findByServiceNameAndMethodAndNamespaceId(
                     metaDataDO.getServiceName(), null, metaDataDO.getNamespaceId())).orElseGet(LinkedList::new);
             for (MetaDataDO b : befores) {
+                if (Objects.equals(b.getId(), metaDataDO.getId()) || Objects.equals(b.getRpcExt(), metaDataDTO.getRpcExt())) {
+                    continue;
+                }
                 MetaDataDO update = MetaDataTransfer.INSTANCE.copy(b);
                 update.setRpcExt(metaDataDTO.getRpcExt());
                 if (metaDataMapper.update(update) > 0) {
                     publisher.onUpdated(update, b);
+                    changedMetaData.add(MetaDataTransfer.INSTANCE.mapToData(update));
                 }
             }
         }
 
-        // publish AppAuthData's update event
-        eventPublisher.publishEvent(new DataChangedEvent(ConfigGroupEnum.META_DATA, DataEventTypeEnum.UPDATE,
-                Collections.singletonList(MetaDataTransfer.INSTANCE.mapToData(metaDataDTO))));
+        // publish MetaData's update event, including sibling methods whose rpc_ext changed
+        if (!changedMetaData.isEmpty()) {
+            eventPublisher.publishEvent(new DataChangedEvent(ConfigGroupEnum.META_DATA, DataEventTypeEnum.UPDATE, changedMetaData));
+        }
         return ShenyuResultMessage.UPDATE_SUCCESS;
     }
 

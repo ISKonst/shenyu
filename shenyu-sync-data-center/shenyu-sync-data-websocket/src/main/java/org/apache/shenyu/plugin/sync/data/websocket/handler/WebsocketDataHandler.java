@@ -19,20 +19,40 @@ package org.apache.shenyu.plugin.sync.data.websocket.handler;
 
 import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import org.apache.shenyu.common.enums.ConfigGroupEnum;
+import org.apache.shenyu.common.enums.DataEventTypeEnum;
+import org.apache.shenyu.common.utils.DigestUtils;
+import org.apache.shenyu.common.utils.InitialSyncApplication;
 import org.apache.shenyu.sync.data.api.AuthDataSubscriber;
 import org.apache.shenyu.sync.data.api.DiscoveryUpstreamDataSubscriber;
 import org.apache.shenyu.sync.data.api.MetaDataSubscriber;
 import org.apache.shenyu.sync.data.api.PluginDataSubscriber;
 import org.apache.shenyu.sync.data.api.ProxySelectorDataSubscriber;
 import org.apache.shenyu.sync.data.api.AiProxyApiKeyDataSubscriber;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * The type Websocket cache handler.
  */
 public class WebsocketDataHandler {
 
-    private static final EnumMap<ConfigGroupEnum, DataHandler> ENUM_MAP = new EnumMap<>(ConfigGroupEnum.class);
+    private static final Logger LOG = LoggerFactory.getLogger(WebsocketDataHandler.class);
+
+    private static final CompletableFuture<Boolean> APPLIED = CompletableFuture.completedFuture(true);
+
+    private final EnumMap<ConfigGroupEnum, DataHandler> handlers = new EnumMap<>(ConfigGroupEnum.class);
+
+    /**
+     * Latest payload per group for the current connection.
+     * Admin can resend the entire group payload, so an identical delivery can share a pending application
+     * or be skipped after success. A failed rule or selector update can be applied again on the next delivery.
+     */
+    private final Map<ConfigGroupEnum, PayloadApplication> lastApplications = new ConcurrentHashMap<>();
 
     /**
      * Instantiates a new Websocket data handler.
@@ -47,14 +67,21 @@ public class WebsocketDataHandler {
                                 final List<ProxySelectorDataSubscriber> proxySelectorDataSubscribers,
                                 final List<DiscoveryUpstreamDataSubscriber> discoveryUpstreamDataSubscribers,
                                 final List<AiProxyApiKeyDataSubscriber> aiProxyApiKeyDataSubscribers) {
-        ENUM_MAP.put(ConfigGroupEnum.PLUGIN, new PluginDataHandler(pluginDataSubscriber));
-        ENUM_MAP.put(ConfigGroupEnum.SELECTOR, new SelectorDataHandler(pluginDataSubscriber));
-        ENUM_MAP.put(ConfigGroupEnum.RULE, new RuleDataHandler(pluginDataSubscriber));
-        ENUM_MAP.put(ConfigGroupEnum.APP_AUTH, new AuthDataHandler(authDataSubscribers));
-        ENUM_MAP.put(ConfigGroupEnum.META_DATA, new MetaDataHandler(metaDataSubscribers));
-        ENUM_MAP.put(ConfigGroupEnum.PROXY_SELECTOR, new ProxySelectorDataHandler(proxySelectorDataSubscribers));
-        ENUM_MAP.put(ConfigGroupEnum.DISCOVER_UPSTREAM, new DiscoveryUpstreamDataHandler(discoveryUpstreamDataSubscribers));
-        ENUM_MAP.put(ConfigGroupEnum.AI_PROXY_API_KEY, new AiProxyApiKeyDataHandler(aiProxyApiKeyDataSubscribers));
+        handlers.put(ConfigGroupEnum.PLUGIN, new PluginDataHandler(pluginDataSubscriber));
+        handlers.put(ConfigGroupEnum.SELECTOR, new SelectorDataHandler(pluginDataSubscriber));
+        handlers.put(ConfigGroupEnum.RULE, new RuleDataHandler(pluginDataSubscriber));
+        handlers.put(ConfigGroupEnum.APP_AUTH, new AuthDataHandler(authDataSubscribers));
+        handlers.put(ConfigGroupEnum.META_DATA, new MetaDataHandler(metaDataSubscribers));
+        handlers.put(ConfigGroupEnum.PROXY_SELECTOR, new ProxySelectorDataHandler(proxySelectorDataSubscribers));
+        handlers.put(ConfigGroupEnum.DISCOVER_UPSTREAM, new DiscoveryUpstreamDataHandler(discoveryUpstreamDataSubscribers));
+        handlers.put(ConfigGroupEnum.AI_PROXY_API_KEY, new AiProxyApiKeyDataHandler(aiProxyApiKeyDataSubscribers));
+    }
+
+    /**
+     * Discard payload application results when a new connection opens.
+     */
+    public void resetApplications() {
+        lastApplications.clear();
     }
 
     /**
@@ -65,7 +92,65 @@ public class WebsocketDataHandler {
      * @param eventType the event type
      */
     public void executor(final ConfigGroupEnum type, final String json, final String eventType) {
-        ENUM_MAP.get(type).handle(json, eventType);
+        final String fingerprint = fingerprintOf(json, eventType);
+        PayloadApplication previous = lastApplications.get(type);
+        if (Objects.nonNull(previous) && previous.matchesAppliedOrPending(fingerprint)) {
+            LOG.info("skip {} event of group {} because the same payload is applied or pending", eventType, type);
+            return;
+        }
+        try {
+            lastApplications.put(type, new PayloadApplication(fingerprint, apply(type, json, eventType)));
+        } catch (RuntimeException ex) {
+            // The failed payload may have modified the cache before throwing.
+            if (Objects.nonNull(previous)) {
+                lastApplications.remove(type, previous);
+            }
+            throw ex;
+        }
     }
 
+    private CompletableFuture<Boolean> apply(final ConfigGroupEnum type, final String json, final String eventType) {
+        DataHandler handler = handlers.get(type);
+        if ((ConfigGroupEnum.RULE == type || ConfigGroupEnum.SELECTOR == type) && DataEventTypeEnum.UPDATE.name().equals(eventType)) {
+            CompletableFuture<Void> completion = InitialSyncApplication.observe(() -> handler.handle(json, eventType));
+            if (InitialSyncApplication.isActive() && completion.isCompletedExceptionally()) {
+                // Preserve immediate failure handling during the initial sync attempt.
+                completion.join();
+            }
+            // A rejected ordinary rule or selector update stays replayable on the same connection.
+            return completion.handle((ignored, failure) -> Objects.isNull(failure));
+        }
+        handler.handle(json, eventType);
+        return APPLIED;
+    }
+
+    private static String fingerprintOf(final String json, final String eventType) {
+        return DigestUtils.md5Hex(String.join("|", String.valueOf(eventType), String.valueOf(json)));
+    }
+
+    /**
+     * Apply a complete group snapshot after verifying the connection namespace.
+     * @param type configuration group
+     * @param json snapshot array
+     * @param snapshotNamespace namespace supplied by Admin
+     * @param connectionNamespace namespace configured on this connection
+     */
+    public void snapshot(final ConfigGroupEnum type, final String json,
+                         final String snapshotNamespace, final String connectionNamespace) {
+        if (Objects.isNull(snapshotNamespace) || snapshotNamespace.isEmpty()
+                || !snapshotNamespace.equals(connectionNamespace)) {
+            throw new IllegalArgumentException("Snapshot namespace does not match the connection");
+        }
+        // The snapshot may replace previously applied rows, even if its application fails partway through.
+        lastApplications.remove(type);
+        ((AbstractDataHandler<?>) handlers.get(type)).handleSnapshot(json, snapshotNamespace);
+    }
+
+    private record PayloadApplication(String fingerprint, CompletableFuture<Boolean> applied) {
+
+        private boolean matchesAppliedOrPending(final String candidate) {
+            // A pending application is shared until its result is known.
+            return fingerprint.equals(candidate) && applied.getNow(true);
+        }
+    }
 }

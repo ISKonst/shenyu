@@ -17,29 +17,39 @@
 
 package org.apache.shenyu.plugin.mcp.server.transport;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.modelcontextprotocol.json.McpJsonMapper;
+import io.modelcontextprotocol.json.TypeRef;
+import io.modelcontextprotocol.json.jackson.JacksonMcpJsonMapper;
 import io.modelcontextprotocol.spec.McpError;
 import io.modelcontextprotocol.spec.McpSchema;
 import io.modelcontextprotocol.spec.McpServerSession;
 import io.modelcontextprotocol.spec.McpServerTransport;
 import io.modelcontextprotocol.spec.McpServerTransportProvider;
+import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.util.Assert;
 import org.apache.shenyu.plugin.mcp.server.holder.ShenyuMcpExchangeHolder;
+import org.apache.shenyu.plugin.mcp.server.session.McpSessionHelper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
 import org.springframework.web.server.ServerWebExchange;
-import reactor.core.Exceptions;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 
 import java.io.IOException;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -52,7 +62,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * @see org.apache.shenyu.plugin.mcp.server.holder.ShenyuMcpExchangeHolder
  * @since 2.7.0.2
  */
-public class ShenyuStreamableHttpServerTransportProvider implements McpServerTransportProvider {
+public class ShenyuStreamableHttpServerTransportProvider implements McpServerTransportProvider, AutoCloseable {
+
+    private static final int INTERNAL_ERROR_CODE = -32603;
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ShenyuStreamableHttpServerTransportProvider.class);
 
@@ -66,15 +78,27 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
      */
     private static final String JSONRPC_VERSION = "2.0";
 
+    private static final Object REQUEST_RESPONSE_CONTEXT_KEY = new Object();
+
     /**
      * MCP initialize method name.
      */
     private static final String INITIALIZE_METHOD = "initialize";
 
+    private static final String BACKEND_INITIALIZE_ID = "__backend_init";
+
     /**
      * Default MCP protocol version.
      */
     private static final String DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+
+    /**
+     * Supported MCP protocol versions.
+     */
+    private static final java.util.Set<String> SUPPORTED_PROTOCOL_VERSIONS = java.util.Set.of(
+            DEFAULT_PROTOCOL_VERSION,
+            "2025-11-25"
+    );
 
     /**
      * Server information constants.
@@ -83,7 +107,16 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
 
     private static final String SERVER_VERSION = "1.0.0";
 
+    private static final String CORS_ALLOW_METHODS = "POST, OPTIONS";
+
+    private static final String CORS_FALLBACK_ALLOW_HEADERS =
+            "Content-Type, Mcp-Session-Id, Authorization, Last-Event-ID, Mcp-Protocol-Version, X-Request, XRequest, xrequest";
+
     private final ObjectMapper objectMapper;
+
+    private final McpJsonMapper jsonMapper;
+
+    private final String configuredCorsAllowHeaders;
 
     private McpServerSession.Factory sessionFactory;
 
@@ -104,6 +137,8 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
      */
     private volatile boolean isClosing;
 
+    private final McpSessionLifecycle lifecycle;
+
     /**
      * Constructs a new Streamable HTTP server transport provider instance.
      *
@@ -112,9 +147,39 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
      * @throws IllegalArgumentException if objectMapper or endpoint is null
      */
     public ShenyuStreamableHttpServerTransportProvider(final ObjectMapper objectMapper, final String endpoint) {
+        this(objectMapper, endpoint, null);
+    }
+
+    /**
+     * Constructs a new Streamable HTTP server transport provider instance.
+     *
+     * @param objectMapper                The ObjectMapper to use for JSON serialization/deserialization
+     * @param endpoint                    The endpoint path for the Streamable HTTP MCP transport
+     * @param configuredCorsAllowHeaders  CORS allow headers configured by {@code shenyu.cross.allowedHeaders}
+     * @throws IllegalArgumentException if objectMapper or endpoint is null
+     */
+    public ShenyuStreamableHttpServerTransportProvider(final ObjectMapper objectMapper,
+                                                       final String endpoint,
+                                                       final String configuredCorsAllowHeaders) {
+        this(objectMapper, endpoint, configuredCorsAllowHeaders, McpSessionPolicy.unlimited());
+    }
+
+    /**
+     * Create a transport with explicit session limits.
+     *
+     * @param objectMapper JSON mapper
+     * @param endpoint transport endpoint
+     * @param configuredCorsAllowHeaders configured CORS headers
+     * @param sessionPolicy per-transport lifecycle policy
+     */
+    public ShenyuStreamableHttpServerTransportProvider(final ObjectMapper objectMapper, final String endpoint,
+                                                       final String configuredCorsAllowHeaders, final McpSessionPolicy sessionPolicy) {
         Assert.notNull(objectMapper, "ObjectMapper must not be null");
         Assert.notNull(endpoint, "Endpoint must not be null");
         this.objectMapper = objectMapper;
+        this.jsonMapper = new JacksonMcpJsonMapper(objectMapper);
+        this.configuredCorsAllowHeaders = configuredCorsAllowHeaders;
+        this.lifecycle = new McpSessionLifecycle(sessionPolicy, this::cleanupSession);
         LOGGER.debug("Created Streamable HTTP transport provider for endpoint: {}", endpoint);
     }
 
@@ -125,6 +190,10 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
      */
     public static StreamableHttpProviderBuilder builder() {
         return new StreamableHttpProviderBuilder();
+    }
+
+    private MessageHandlingResult createMessageHandlingResult(final int statusCode, final Object responseBody, final String sessionId) {
+        return new MessageHandlingResult(statusCode, responseBody, sessionId, jsonMapper);
     }
 
     @Override
@@ -151,20 +220,16 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
 
     @Override
     public Mono<Void> closeGracefully() {
+        return Mono.defer(() -> {
+            isClosing = true;
+            return lifecycle.closeGracefully();
+        });
+    }
+
+    @Override
+    public void close() {
         isClosing = true;
-        if (sessions.isEmpty()) {
-            LOGGER.debug("No active sessions to close during graceful shutdown");
-            return Mono.empty();
-        }
-        LOGGER.debug("Initiating graceful shutdown of {} active sessions", sessions.size());
-        return Flux.fromIterable(sessions.values())
-                .flatMap(McpServerSession::closeGracefully)
-                .doOnComplete(() -> {
-                    sessions.clear();
-                    sessionTransports.clear();
-                    LOGGER.debug("Graceful shutdown completed - all sessions and transports cleared");
-                })
-                .then();
+        lifecycle.close();
     }
 
     /**
@@ -177,24 +242,19 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
         if (isClosing) {
             return ServerResponse.status(HttpStatus.SERVICE_UNAVAILABLE).bodyValue("Server is shutting down");
         }
+        if ("OPTIONS".equalsIgnoreCase(request.methodName())) {
+            // Handle CORS preflight requests
+            return applyCorsHeaders(request, ServerResponse.ok(), CORS_ALLOW_METHODS)
+                    .header("Access-Control-Max-Age", "3600")
+                    .build();
+        }
         if (Objects.isNull(sessionFactory)) {
             LOGGER.error("SessionFactory is null - MCP server not properly initialized");
             return ServerResponse.status(HttpStatus.INTERNAL_SERVER_ERROR).bodyValue("MCP server not properly initialized");
         }
-        if ("OPTIONS".equalsIgnoreCase(request.methodName())) {
-            // Handle CORS preflight requests
-            return ServerResponse.ok()
-                    .header("Access-Control-Allow-Origin", "*")
-                    .header("Access-Control-Allow-Headers", "Content-Type, Mcp-Session-Id, Authorization")
-                    .header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                    .header("Access-Control-Max-Age", "3600")
-                    .build();
-        } else if ("GET".equalsIgnoreCase(request.methodName())) {
+        if ("GET".equalsIgnoreCase(request.methodName())) {
             // Streamable HTTP protocol does not support GET requests, return 405 error
-            return ServerResponse.status(HttpStatus.METHOD_NOT_ALLOWED)
-                    .header("Access-Control-Allow-Origin", "*")
-                    .header("Access-Control-Allow-Headers", "Content-Type, Mcp-Session-Id, Authorization")
-                    .header("Access-Control-Allow-Methods", "POST, OPTIONS")
+            return applyCorsHeaders(request, ServerResponse.status(HttpStatus.METHOD_NOT_ALLOWED), CORS_ALLOW_METHODS)
                     .header("Allow", "POST, OPTIONS")
                     .contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(new java.util.HashMap<String, Object>() {{
@@ -203,16 +263,20 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
                                     put("message", "Streamable HTTP does not support GET requests. Please use POST requests for all MCP operations.");
                                 }});
                         }});
-        } else if ("POST".equalsIgnoreCase(request.methodName())) {
+        }
+        if ("POST".equalsIgnoreCase(request.methodName())) {
             // Extract ServerWebExchange from ServerRequest
             final ServerWebExchange exchange = request.exchange();
             return handleMessageEndpoint(exchange, request).flatMap(result -> {
-                ServerResponse.BodyBuilder builder = ServerResponse.status(HttpStatus.valueOf(result.getStatusCode()))
-                        .header("Access-Control-Allow-Origin", "*")
-                        .header("Access-Control-Allow-Headers", "Content-Type, Mcp-Session-Id, Authorization")
-                        .header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+                ServerResponse.BodyBuilder builder = applyCorsHeaders(request,
+                        ServerResponse.status(HttpStatus.valueOf(result.getStatusCode())), CORS_ALLOW_METHODS);
                 if (Objects.nonNull(result.getSessionId())) {
                     builder.header(SESSION_ID_HEADER, result.getSessionId());
+                }
+                // Notifications are acknowledged with 202 Accepted and an empty body
+                // per the Streamable HTTP spec.
+                if (Objects.isNull(result.getResponseBody())) {
+                    return builder.build();
                 }
                 builder.contentType(MediaType.APPLICATION_JSON);
                 return builder.bodyValue(result.getResponseBodyAsJson());
@@ -240,7 +304,7 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
                     LOGGER.debug("Received request body with length: {} chars", body.length());
                     try {
                         // Deserialize JSON-RPC request
-                        final McpSchema.JSONRPCMessage message = McpSchema.deserializeJsonRpcMessage(objectMapper, body);
+                        final McpSchema.JSONRPCMessage message = McpSchema.deserializeJsonRpcMessage(jsonMapper, body);
                         LOGGER.debug("Parsed JSON-RPC message of type: {}", message.getClass().getSimpleName());
                         // Handle initialize requests specially
                         if (isInitializeRequest(message)) {
@@ -251,11 +315,11 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
                     } catch (IOException e) {
                         LOGGER.warn("Failed to parse JSON-RPC message: {}", e.getMessage());
                         final Object errorResponse = createJsonRpcError(null, -32700, "Parse error: Invalid JSON-RPC message");
-                        return Mono.just(new MessageHandlingResult(400, errorResponse, null));
+                        return Mono.just(createMessageHandlingResult(400, errorResponse, null));
                     } catch (Exception e) {
                         LOGGER.error("Unexpected error handling message: {}", e.getMessage(), e);
                         final Object errorResponse = createJsonRpcError(null, -32603, "Internal error: " + e.getMessage());
-                        return Mono.just(new MessageHandlingResult(500, errorResponse, null));
+                        return Mono.just(createMessageHandlingResult(500, errorResponse, null));
                     }
                 });
     }
@@ -286,14 +350,12 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
         try {
             // Create new session and transport
             final StreamableHttpSessionTransport transport = new StreamableHttpSessionTransport();
-            final McpServerSession session = sessionFactory.create(transport);
+            final McpServerSession session = createSession(transport, exchange);
             final String newSessionId = session.getId();
+            transport.setSessionId(newSessionId);
             LOGGER.debug("Created new MCP session: {}", newSessionId);
             // Store session and transport for reuse
-            sessions.put(newSessionId, session);
-            sessionTransports.put(newSessionId, transport);
             // Configure exchange attributes
-            configureExchangeForSession(exchange, newSessionId);
             // Extract and validate protocol version
             final Object messageId = extractMessageId(message);
             final String clientProtocolVersion = extractProtocolVersionFromInitialize(message);
@@ -301,18 +363,18 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
                 LOGGER.warn("Unsupported protocol version requested: {}", clientProtocolVersion);
                 cleanupInvalidSession(newSessionId);
                 final Object errorResponse = createJsonRpcError(messageId, -32600,
-                        "Unsupported protocol version. Supported versions: ['" + DEFAULT_PROTOCOL_VERSION + "']");
-                return Mono.just(new MessageHandlingResult(400, errorResponse, null));
+                        "Unsupported protocol version. Supported versions: " + SUPPORTED_PROTOCOL_VERSIONS);
+                return Mono.just(createMessageHandlingResult(400, errorResponse, null));
             }
             // Create initialize response
             final Object initializeResponse = createInitializeResponse(messageId, clientProtocolVersion, newSessionId);
             LOGGER.debug("Initialize request processed successfully for session: {}", newSessionId);
-            return Mono.just(new MessageHandlingResult(200, initializeResponse, newSessionId));
+            return Mono.just(createMessageHandlingResult(200, initializeResponse, newSessionId));
         } catch (Exception e) {
             LOGGER.error("Error handling initialize request: {}", e.getMessage(), e);
-            final Object errorResponse = createJsonRpcError(extractMessageId(message), -32603,
+            final Object errorResponse = createJsonRpcError(extractMessageId(message), INTERNAL_ERROR_CODE,
                     "Internal error during initialization: " + e.getMessage());
-            return Mono.just(new MessageHandlingResult(500, errorResponse, null));
+            return Mono.just(createMessageHandlingResult(sessionFailureStatus(e), errorResponse, null));
         }
     }
 
@@ -342,22 +404,11 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
             return createSessionAndRestoreId(exchange, message, requestedSessionId, messageId);
         }
         LOGGER.debug("Processing request for existing session: {}", requestedSessionId);
-        final ServerWebExchange existingExchange = ShenyuMcpExchangeHolder.get(requestedSessionId);
-        LOGGER.debug("Checking exchange mapping for session {}: existing={}", requestedSessionId,
-                Objects.nonNull(existingExchange) ? "present (ID: " + System.identityHashCode(existingExchange) + ")" : "null");
-        if (Objects.isNull(ShenyuMcpExchangeHolder.get(requestedSessionId))) {
-            LOGGER.info("Exchange mapping lost for session {}, re-binding new exchange (ID: {})",
-                    requestedSessionId, System.identityHashCode(exchange));
-            configureExchangeForSession(exchange, requestedSessionId);
-            LOGGER.info("Re-bound ServerWebExchange to session {} after reconnect", requestedSessionId);
-        } else {
-            LOGGER.debug("Exchange mapping already exists for session {}, using existing exchange", requestedSessionId);
-        }
-        return processWithExistingSession(existingSession, requestedSessionId, message, messageId)
+        return processWithExistingSession(exchange, existingSession, requestedSessionId, message, messageId)
                 .map(result -> {
                     if (!requestedSessionId.equals(result.getSessionId())) {
                         LOGGER.info("Returning actual session ID {} instead of requested ID {}", result.getSessionId(), requestedSessionId);
-                        return new MessageHandlingResult(result.getStatusCode(), result.getResponseBody(), result.getSessionId());
+                        return createMessageHandlingResult(result.getStatusCode(), result.getResponseBody(), result.getSessionId());
                     }
                     return result;
                 });
@@ -383,30 +434,8 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
     private Mono<MessageHandlingResult> createTemporarySessionAndProcess(final ServerWebExchange exchange,
                                                                          final McpSchema.JSONRPCMessage message,
                                                                          final Object messageId) {
-        try {
-            final StreamableHttpSessionTransport tempTransport = new StreamableHttpSessionTransport();
-            final McpServerSession tempSession = sessionFactory.create(tempTransport);
-            final String actualSessionId = tempSession.getId();
-            LOGGER.info("Created temporary session: {}", actualSessionId);
-            sessions.put(actualSessionId, tempSession);
-            sessionTransports.put(actualSessionId, tempTransport);
-            configureExchangeForSession(exchange, actualSessionId);
-            LOGGER.debug("Bound exchange to temporary session: {} before handshake", actualSessionId);
-            initializeSessionDirectly(tempSession, actualSessionId);
-            tempTransport.resetCapturedMessage();
-            return processWithExistingSession(tempSession, actualSessionId, message, messageId)
-                    .doFinally(signalType -> {
-                        LOGGER.debug("Cleaning up temporary session: {} (signal: {})", actualSessionId, signalType);
-                        removeSession(actualSessionId);
-                        ShenyuMcpExchangeHolder.remove(actualSessionId);
-                    })
-                    .map(result -> new MessageHandlingResult(result.getStatusCode(), result.getResponseBody(), null));
-        } catch (Exception e) {
-            LOGGER.error("Error creating temporary session: {}", e.getMessage(), e);
-            final Object errorResponse = createJsonRpcError(messageId, -32603,
-                    "Internal error creating temporary session: " + e.getMessage());
-            return Mono.just(new MessageHandlingResult(500, errorResponse, null));
-        }
+        return processTransientSession(exchange, message, null, messageId)
+                .map(result -> createMessageHandlingResult(result.getStatusCode(), result.getResponseBody(), null));
     }
 
     /**
@@ -414,10 +443,11 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
      * This method handles scenarios where a client provides a session ID that no longer
      * exists on the server (e.g., server restart, session timeout, network disconnection).
      * A new session is created using the MCP framework, which generates its own session ID.
-     * The client receives the new session ID for subsequent requests.
+     * The session is only used to process the current request and is cleaned up afterwards,
+     * so an unknown or stale session ID cannot leave orphaned sessions in the maps.
      * Important: The MCP framework generates its own session IDs, so the
      * client's requested session ID may differ from the actual session ID returned.
-     * The response includes the actual session ID that should be used for future requests.
+     * The response includes the actual session ID used to process this request.
      *
      * @param exchange           the server web exchange
      * @param message            the JSON-RPC message
@@ -429,31 +459,33 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
                                                                   final McpSchema.JSONRPCMessage message,
                                                                   final String requestedSessionId,
                                                                   final Object messageId) {
-        try {
-            final StreamableHttpSessionTransport newTransport = new StreamableHttpSessionTransport(requestedSessionId);
-            final McpServerSession newSession = sessionFactory.create(newTransport);
-            final String actualSessionId = newSession.getId();
-            LOGGER.info("Created new session - requested ID: {}, actual ID: {}", requestedSessionId, actualSessionId);
-            sessions.put(actualSessionId, newSession);
-            sessionTransports.put(actualSessionId, newTransport);
-            configureExchangeForSession(exchange, actualSessionId);
-            LOGGER.debug("Bound exchange to restored session: {} before handshake", actualSessionId);
-            initializeSessionDirectly(newSession, actualSessionId);
-            newTransport.resetCapturedMessage();
-            return processWithExistingSession(newSession, actualSessionId, message, messageId)
-                    .map(result -> {
-                        if (!actualSessionId.equals(requestedSessionId)) {
-                            LOGGER.info("Returning actual session ID {} instead of requested ID {}", actualSessionId, requestedSessionId);
-                            return new MessageHandlingResult(result.getStatusCode(), result.getResponseBody(), actualSessionId);
-                        }
-                        return result;
-                    });
-        } catch (Exception e) {
-            LOGGER.error("Error creating session with restored ID {}: {}", requestedSessionId, e.getMessage(), e);
-            final Object errorResponse = createJsonRpcError(messageId, -32603,
-                    "Internal error restoring session: " + e.getMessage());
-            return Mono.just(new MessageHandlingResult(500, errorResponse, requestedSessionId));
-        }
+        return processTransientSession(exchange, message, requestedSessionId, messageId);
+    }
+
+    private Mono<MessageHandlingResult> processTransientSession(final ServerWebExchange exchange, final McpSchema.JSONRPCMessage message,
+                                                               final String requestedSessionId, final Object messageId) {
+        return Mono.defer(() -> {
+            final StreamableHttpSessionTransport transport = Objects.isNull(requestedSessionId)
+                    ? new StreamableHttpSessionTransport() : new StreamableHttpSessionTransport(requestedSessionId);
+            return Mono.using(() -> createSession(transport, exchange),
+                    session -> lifecycle.withActivity(session.getId(), () -> initializeTransientSession(session, transport)
+                            .then(Mono.defer(() -> processSessionMessage(exchange, session, session.getId(), message, messageId)))),
+                    session -> removeSession(session.getId()));
+        }).onErrorResume(error -> Mono.just(createMessageHandlingResult(sessionFailureStatus(error),
+                createJsonRpcError(messageId, INTERNAL_ERROR_CODE, "Unable to process transient MCP session"), requestedSessionId)));
+    }
+
+    private McpServerSession createSession(final StreamableHttpSessionTransport transport, final ServerWebExchange exchange) {
+        return lifecycle.create(() -> sessionFactory.create(transport), session -> {
+            transport.setSessionId(session.getId());
+            sessions.put(session.getId(), session);
+            sessionTransports.put(session.getId(), transport);
+            configureExchangeForSession(exchange, session.getId());
+        });
+    }
+
+    private int sessionFailureStatus(final Throwable error) {
+        return error instanceof ResponseStatusException status ? status.getStatusCode().value() : HttpStatus.INTERNAL_SERVER_ERROR.value();
     }
 
     /**
@@ -461,35 +493,77 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
      * This method contains the core message processing logic that is shared
      * between regular requests, temporary sessions, and restored sessions.
      *
+     * @param exchange  the current request exchange
      * @param session   the MCP server session
      * @param sessionId the session identifier
      * @param message   the JSON-RPC message
      * @param messageId the message ID for correlation
      * @return a Mono containing the processing result
      */
-    private Mono<MessageHandlingResult> processWithExistingSession(final McpServerSession session,
+    private Mono<MessageHandlingResult> processWithExistingSession(final ServerWebExchange exchange,
+                                                                   final McpServerSession session,
                                                                    final String sessionId,
                                                                    final McpSchema.JSONRPCMessage message,
                                                                    final Object messageId) {
-        // Verify exchange is available before processing
-        final ServerWebExchange verifyExchange = ShenyuMcpExchangeHolder.get(sessionId);
-        if (Objects.isNull(verifyExchange)) {
-            LOGGER.error("CRITICAL: No exchange found in ShenyuMcpExchangeHolder for session {} when processing business request. This will cause ToolCallback to fail.", sessionId);
-        } else {
-            LOGGER.debug("Exchange verification passed for session {} (exchange ID: {})",
-                    sessionId, System.identityHashCode(verifyExchange));
+        return lifecycle.withActivity(sessionId, () -> processSessionMessage(exchange, session, sessionId, message, messageId));
+    }
+
+    private Mono<MessageHandlingResult> processSessionMessage(final ServerWebExchange exchange, final McpServerSession session,
+                                                              final String sessionId, final McpSchema.JSONRPCMessage message, final Object messageId) {
+        if (Objects.isNull(ShenyuMcpExchangeHolder.get(sessionId))) {
+            configureExchangeForSession(exchange, sessionId);
         }
         final StreamableHttpSessionTransport transport = getSessionTransport(sessionId);
+        // JSON-RPC notifications (messages without an id, e.g. notifications/initialized,
+        // notifications/cancelled) must be acknowledged with HTTP 202 and an empty body
+        // per the Streamable HTTP spec. They are still dispatched to the MCP framework so
+        // that session state is updated, but they never produce a JSON-RPC response, so we
+        // must not wait for a captured transport response here. Otherwise a stale response
+        // from a previous request could be replayed with the wrong id.
+        if (message instanceof McpSchema.JSONRPCNotification) {
+            final McpTransportContext transportContext = McpTransportContext.create(
+                    Map.of(McpSessionHelper.SHENYU_EXCHANGE_CONTEXT_KEY, exchange));
+            return Mono.defer(() -> session.handle(message))
+                    .contextWrite(context -> context.put(McpTransportContext.KEY, transportContext))
+                    .cast(Object.class)
+                    .doOnSuccess(result -> LOGGER.debug("Successfully processed notification for session: {}", sessionId))
+                    .thenReturn(createMessageHandlingResult(HttpStatus.ACCEPTED.value(), null, sessionId))
+                    .onErrorResume(error -> {
+                        LOGGER.error("Error processing notification for session {}: {}", sessionId, error.getMessage(), error);
+                        final Object errorResponse = createJsonRpcError(null, -32603,
+                                "Internal error: " + error.getMessage());
+                        return Mono.just(createMessageHandlingResult(500, errorResponse, sessionId));
+                    });
+        }
         // Let MCP framework handle the message - framework will send response through transport
-        return session.handle(message)
-                .cast(Object.class)
-                .doOnSuccess(result -> LOGGER.debug("Successfully processed message for session: {}", sessionId))
-                .then(waitForTransportResponse(transport, sessionId, messageId))
+        final McpTransportContext transportContext = McpTransportContext.create(
+                Map.of(McpSessionHelper.SHENYU_EXCHANGE_CONTEXT_KEY, exchange));
+        return Mono.defer(() -> {
+            if (Objects.isNull(transport)) {
+                return Mono.error(new IllegalStateException("MCP session is closed"));
+            }
+            final boolean requestMessage = message instanceof McpSchema.JSONRPCRequest;
+            final PendingResponse pending = requestMessage && Objects.nonNull(messageId) ? transport.registerRequest(messageId) : null;
+            if (requestMessage && Objects.isNull(pending)) {
+                return Mono.just(createMessageHandlingResult(HttpStatus.BAD_REQUEST.value(),
+                        createJsonRpcError(messageId, -32600, "Invalid or duplicate pending request id"), sessionId));
+            }
+            Mono<MessageHandlingResult> result = Mono.defer(() -> session.handle(message))
+                    .contextWrite(context -> Objects.isNull(pending) ? context.put(McpTransportContext.KEY, transportContext)
+                            : context.put(McpTransportContext.KEY, transportContext).put(REQUEST_RESPONSE_CONTEXT_KEY, pending))
+                    .then(waitForTransportResponse(transport, sessionId, messageId, pending));
+            if (Objects.nonNull(pending)) {
+                final Mono<MessageHandlingResult> closed = pending.closed.asMono().then(Mono.error(new IllegalStateException("MCP session is closed")));
+                result = Mono.firstWithSignal(closed, result)
+                        .doFinally(signal -> transport.finishRequest(pending));
+            }
+            return result;
+        })
                 .onErrorResume(error -> {
                     LOGGER.error("Error processing message for session {}: {}", sessionId, error.getMessage(), error);
                     final Object errorResponse = createJsonRpcError(messageId, -32603,
                             "Internal error: " + error.getMessage());
-                    return Mono.just(new MessageHandlingResult(500, errorResponse, sessionId));
+                    return Mono.just(createMessageHandlingResult(500, errorResponse, sessionId));
                 });
     }
 
@@ -522,8 +596,7 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
      * @param sessionId the session ID to clean up
      */
     private void cleanupInvalidSession(final String sessionId) {
-        sessions.remove(sessionId);
-        sessionTransports.remove(sessionId);
+        removeSession(sessionId);
         LOGGER.debug("Cleaned up invalid session: {}", sessionId);
     }
 
@@ -552,7 +625,7 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
      * @return true if the version is supported
      */
     private boolean isSupportedProtocolVersion(final String version) {
-        return DEFAULT_PROTOCOL_VERSION.equals(version);
+        return SUPPORTED_PROTOCOL_VERSIONS.contains(version);
     }
 
     /**
@@ -631,6 +704,81 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
         return response;
     }
 
+    private ServerResponse.BodyBuilder applyCorsHeaders(final ServerRequest request,
+                                                        final ServerResponse.BodyBuilder builder,
+                                                        final String allowMethods) {
+        return builder.headers(headers -> {
+            headers.set("Access-Control-Allow-Origin", resolveAllowOrigin(request));
+            headers.set("Access-Control-Allow-Headers", resolveAllowHeaders(request));
+            headers.set("Access-Control-Allow-Methods", allowMethods);
+            mergeVaryHeaders(headers);
+        });
+    }
+
+    private String resolveAllowOrigin(final ServerRequest request) {
+        final String origin = request.headers().firstHeader("Origin");
+        return Objects.nonNull(origin) && !origin.isBlank() ? origin : "*";
+    }
+
+    private String resolveAllowHeaders(final ServerRequest request) {
+        final Set<String> configuredHeaders = toHeaderSet(resolveConfiguredAllowHeaders());
+        final String requestedHeaders = request.headers().firstHeader("Access-Control-Request-Headers");
+        if (configuredHeaders.contains("*")) {
+            if (Objects.nonNull(requestedHeaders) && !requestedHeaders.isBlank()) {
+                return String.join(", ", toHeaderSet(requestedHeaders));
+            }
+            return "*";
+        }
+        if (Objects.isNull(requestedHeaders) || requestedHeaders.isBlank()) {
+            return String.join(", ", configuredHeaders);
+        }
+        final Set<String> configuredLowercaseHeaders = new LinkedHashSet<>();
+        for (String header : configuredHeaders) {
+            configuredLowercaseHeaders.add(header.toLowerCase(Locale.ROOT));
+        }
+        final Set<String> effectiveHeaders = new LinkedHashSet<>();
+        for (String requestedHeader : requestedHeaders.split(",")) {
+            final String header = requestedHeader.trim();
+            if (!header.isEmpty() && configuredLowercaseHeaders.contains(header.toLowerCase(Locale.ROOT))) {
+                effectiveHeaders.add(header);
+            }
+        }
+        return effectiveHeaders.isEmpty()
+                ? String.join(", ", configuredHeaders)
+                : String.join(", ", effectiveHeaders);
+    }
+
+    private String resolveConfiguredAllowHeaders() {
+        return Objects.nonNull(configuredCorsAllowHeaders) && !configuredCorsAllowHeaders.isBlank()
+                ? configuredCorsAllowHeaders : CORS_FALLBACK_ALLOW_HEADERS;
+    }
+
+    private Set<String> toHeaderSet(final String headers) {
+        final Set<String> headerSet = new LinkedHashSet<>();
+        for (String header : headers.split(",")) {
+            final String trimmed = header.trim();
+            if (!trimmed.isEmpty()) {
+                headerSet.add(trimmed);
+            }
+        }
+        return headerSet;
+    }
+
+    private void mergeVaryHeaders(final HttpHeaders headers) {
+        final Set<String> varyValues = new LinkedHashSet<>();
+        for (String varyHeader : headers.getOrEmpty(HttpHeaders.VARY)) {
+            for (String varyValue : varyHeader.split(",")) {
+                final String trimmed = varyValue.trim();
+                if (!trimmed.isEmpty()) {
+                    varyValues.add(trimmed);
+                }
+            }
+        }
+        varyValues.add("Origin");
+        varyValues.add("Access-Control-Request-Headers");
+        headers.setVary(List.copyOf(varyValues));
+    }
+
     /**
      * Extracts the session ID from the request headers or query parameters.
      *
@@ -653,8 +801,27 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
      * @param sessionId the session ID to remove
      */
     public void removeSession(final String sessionId) {
+        lifecycle.remove(sessionId);
+    }
+
+    /**
+     * Bind a request without racing idle reclamation or resurrecting stale IDs.
+     *
+     * @param sessionId session identifier
+     * @param exchange request exchange
+     * @return whether the live session accepted the exchange
+     */
+    public boolean bindExchange(final String sessionId, final ServerWebExchange exchange) {
+        return lifecycle.bind(sessionId, () -> ShenyuMcpExchangeHolder.put(sessionId, exchange));
+    }
+
+    private void cleanupSession(final String sessionId) {
         final McpServerSession removedSession = sessions.remove(sessionId);
         final StreamableHttpSessionTransport removedTransport = sessionTransports.remove(sessionId);
+        if (Objects.nonNull(removedTransport)) {
+            removedTransport.closeRequests();
+        }
+        ShenyuMcpExchangeHolder.remove(sessionId);
         if (Objects.nonNull(removedSession) || Objects.nonNull(removedTransport)) {
             LOGGER.debug("Removed session and transport: {}", sessionId);
         }
@@ -678,230 +845,68 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
      * @param transport the session transport to check for responses
      * @param sessionId the session identifier for logging
      * @param messageId the original message ID for correlation
+     * @param pending the response owned by this request, or null for non-request messages
      * @return a Mono containing the message handling result
      */
     private Mono<MessageHandlingResult> waitForTransportResponse(final StreamableHttpSessionTransport transport,
                                                                  final String sessionId,
-                                                                 final Object messageId) {
+                                                                 final Object messageId,
+                                                                 final PendingResponse pending) {
         return Mono.fromCallable(() -> {
-            if (Objects.nonNull(transport) && transport.isResponseReady() && Objects.nonNull(transport.getLastSentMessage())) {
-                final McpSchema.JSONRPCMessage sentMessage = transport.getLastSentMessage();
+            final McpSchema.JSONRPCMessage sentMessage = Objects.nonNull(pending)
+                    ? transport.getRequestResponse(pending) : transport.getResponse(messageId);
+            if (Objects.nonNull(sentMessage)) {
                 LOGGER.debug("Retrieved captured response from transport for session: {}", sessionId);
-                return new MessageHandlingResult(200, sentMessage, sessionId);
+                return createMessageHandlingResult(200, sentMessage, sessionId);
             } else {
                 LOGGER.debug("No response captured from transport, returning default success for session: {}", sessionId);
                 final Object successResponse = createJsonRpcResponse(messageId, new java.util.HashMap<>());
-                return new MessageHandlingResult(200, successResponse, sessionId);
+                return createMessageHandlingResult(200, successResponse, sessionId);
             }
         });
     }
 
-    /**
-     * Performs backend session initialization using async MCP protocol handshake.
-     * Simulates complete initialize request-response cycle to ensure session's internal
-     * state machine transitions correctly. Uses async operations to avoid blocking Netty threads.
-     *
-     * @param session   the MCP server session
-     * @param sessionId the session identifier
-     */
-    private void initializeSessionDirectly(final McpServerSession session, final String sessionId) {
-        try {
-            // Core strategy: Simulate complete initialize request-response cycle
-            // This ensures the session's internal state machine transitions correctly
-            LOGGER.debug("Starting backend initialization for session: {}", sessionId);
-            // Create a proper initialize request
-            final String initRequestJson = createInitializeRequest();
-            final McpSchema.JSONRPCMessage initRequest = McpSchema.deserializeJsonRpcMessage(objectMapper, initRequestJson);
-            LOGGER.debug("Created initialize request for session: {}", sessionId);
-            // Use subscribe instead of block to avoid blocking in Netty thread
-            session.handle(initRequest)
-                    .doOnSuccess(v -> {
-                        LOGGER.debug("Initialize request processed successfully for session: {}", sessionId);
-                        // Complete the handshake by sending a notification to finalize session state
-                        try {
-                            final StreamableHttpSessionTransport transport = sessionTransports.get(sessionId);
-                            if (Objects.nonNull(transport) && transport.isResponseReady()) {
-                                LOGGER.debug("Initialize response captured, session {} should be ready", sessionId);
-                                // Complete the handshake by sending a notification to finalize session state
-                                completeInitializationHandshakeAsync(session, sessionId);
-                            } else {
-                                LOGGER.warn("No initialize response captured for session: {}", sessionId);
-                            }
-                        } catch (Exception e) {
-                            LOGGER.error("Error checking initialize response for session {}: {}", sessionId, e.getMessage());
-                        }
-                    })
-                    .doOnError(e -> {
-                        LOGGER.error("Failed to process initialize request for session {}: {}", sessionId, e.getMessage(), e);
-                    })
-                    // Use subscribe instead of block to avoid blocking
-                    .subscribe();
-            LOGGER.debug("Backend initialization completed for session: {}", sessionId);
-            // Verify initialization success
-            if (verifySessionInitialized(session, sessionId)) {
-                LOGGER.info("Session {} successfully initialized and ready for business requests", sessionId);
-            } else {
-                LOGGER.warn("Session {} initialization may be incomplete - proceeding anyway", sessionId);
+    private Mono<Void> initializeTransientSession(final McpServerSession session, final StreamableHttpSessionTransport transport) {
+        final McpSchema.JSONRPCRequest initialize = new McpSchema.JSONRPCRequest(JSONRPC_VERSION, INITIALIZE_METHOD, BACKEND_INITIALIZE_ID,
+                Map.of("protocolVersion", DEFAULT_PROTOCOL_VERSION, "capabilities", Map.of("roots", Map.of()),
+                        "clientInfo", Map.of("name", "ShenyuMcpClient", "version", "1.0.0")));
+        // The SDK can complete handle() after sending a JSON-RPC error. Only acknowledge a successful response.
+        return Mono.defer(() -> session.handle(initialize)).then(Mono.defer(() -> {
+            final McpSchema.JSONRPCMessage message = transport.getLastSentMessage(BACKEND_INITIALIZE_ID);
+            transport.resetCapturedMessage();
+            if (!(message instanceof McpSchema.JSONRPCResponse response) || Objects.nonNull(response.error()) || Objects.isNull(response.result())) {
+                return Mono.error(new IllegalStateException("MCP session initialization failed"));
             }
-        } catch (Exception e) {
-            LOGGER.error("Unexpected error during session initialization for {}: {}", sessionId, e.getMessage(), e);
+            return session.handle(new McpSchema.JSONRPCNotification(JSONRPC_VERSION, "notifications/initialized", Map.of()));
+        }));
+    }
+
+    /** Response and close signal belonging to one subscribed HTTP request, never just to an RPC id. */
+    private static final class PendingResponse {
+
+        private final Object messageId;
+
+        private final Sinks.Empty<Void> closed = Sinks.empty();
+
+        private McpSchema.JSONRPCMessage response;
+
+        private PendingResponse(final Object messageId) {
+            this.messageId = messageId;
         }
     }
 
-    /**
-     * Creates a proper initialize request JSON for backend session initialization.
-     *
-     * @return the initialize request JSON string
-     */
-    private String createInitializeRequest() {
-        final Map<String, Object> params = new java.util.HashMap<>();
-        params.put("protocolVersion", DEFAULT_PROTOCOL_VERSION);
-        params.put("capabilities", new java.util.HashMap<String, Object>() {{
-                put("roots", new java.util.ArrayList<>());
-            }});
-        params.put("clientInfo", new java.util.HashMap<String, Object>() {{
-                put("name", "ShenyuMcpClient");
-                put("version", "1.0.0");
-            }});
-        final Map<String, Object> request = new java.util.HashMap<>();
-        request.put("jsonrpc", JSONRPC_VERSION);
-        request.put("id", "__backend_init");
-        request.put("method", INITIALIZE_METHOD);
-        request.put("params", params);
-        try {
-            return objectMapper.writeValueAsString(request);
-        } catch (Exception e) {
-            LOGGER.error("Failed to create initialize request JSON: {}", e.getMessage());
-            return "{\"jsonrpc\":\"2.0\",\"id\":\"__backend_init\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"" + DEFAULT_PROTOCOL_VERSION + "\"}}";
-        }
-    }
-
-    /**
-     * Verifies that a session has been properly initialized.
-     *
-     * @param session   the MCP server session to verify
-     * @param sessionId the session identifier for logging
-     * @return true if the session appears to be initialized
-     */
-    private boolean verifySessionInitialized(final McpServerSession session, final String sessionId) {
-        try {
-            // Strategy 1: Check for 'initialized' field
-            try {
-                final java.lang.reflect.Field initializedField = session.getClass().getDeclaredField("initialized");
-                initializedField.setAccessible(true);
-                final Object value = initializedField.get(session);
-                final boolean isInitialized = Boolean.TRUE.equals(value);
-                LOGGER.debug("Session {} initialized field value: {}", sessionId, isInitialized);
-                return isInitialized;
-            } catch (NoSuchFieldException | IllegalAccessException e) {
-                LOGGER.debug("No 'initialized' field found or accessible in session: {}", e.getMessage());
-            }
-            // Strategy 2: Check for 'state' field
-            try {
-                final java.lang.reflect.Field stateField = session.getClass().getDeclaredField("state");
-                stateField.setAccessible(true);
-                final Object stateValue = stateField.get(session);
-                if (Objects.nonNull(stateValue)) {
-                    final String stateStr = stateValue.toString().toLowerCase();
-                    final boolean isInitialized = stateStr.contains("init") && !stateStr.contains("uninit");
-                    LOGGER.debug("Session {} state value: {} (initialized: {})", sessionId, stateValue, isInitialized);
-                    return isInitialized;
-                }
-            } catch (NoSuchFieldException | IllegalAccessException e) {
-                LOGGER.debug("No 'state' field found or accessible in session: {}", e.getMessage());
-            }
-            // Strategy 3: Check transport response
-            final StreamableHttpSessionTransport transport = sessionTransports.get(sessionId);
-            if (Objects.nonNull(transport)) {
-                final boolean hasResponse = transport.isResponseReady();
-                LOGGER.debug("Session {} transport has response ready: {}", sessionId, hasResponse);
-                // If we have a response, the session likely processed the initialize request
-                return hasResponse;
-            }
-            LOGGER.debug("Unable to verify initialization state for session: {}", sessionId);
-            // Unable to verify, assume not initialized
-            return false;
-        } catch (Exception e) {
-            LOGGER.error("Error verifying session initialization for {}: {}", sessionId, e.getMessage());
-            return false;
-        }
-    }
-
-    /**
-     * Completes the handshake by sending a notification to finalize session state asynchronously.
-     * Uses multiple strategies to ensure session state is properly set, including sending
-     * initialized notifications and using reflection as fallback.
-     *
-     * @param session   the MCP server session
-     * @param sessionId the session identifier
-     */
-    private void completeInitializationHandshakeAsync(final McpServerSession session, final String sessionId) {
-        try {
-            // Strategy 1: Send a "initialized" notification to complete the handshake
-            try {
-                final Map<String, Object> notification = new java.util.HashMap<>();
-                notification.put("jsonrpc", JSONRPC_VERSION);
-                notification.put("method", "notifications/initialized");
-                notification.put("params", new java.util.HashMap<>());
-                final String notificationJson = objectMapper.writeValueAsString(notification);
-                final McpSchema.JSONRPCMessage notificationMessage = McpSchema.deserializeJsonRpcMessage(objectMapper, notificationJson);
-                session.handle(notificationMessage)
-                        .doOnSuccess(v -> {
-                            LOGGER.debug("Initialized notification sent successfully for session: {}", sessionId);
-                        })
-                        .doOnError(e -> {
-                            LOGGER.debug("Initialized notification failed for session {}: {}", sessionId, e.getMessage());
-                        })
-                        .onErrorComplete()
-                        .subscribe();
-            } catch (Exception e) {
-                LOGGER.debug("Strategy 1 failed: {}", e.getMessage());
-            }
-            // Strategy 2: Force state transition using reflection as a fallback
-            try {
-                final java.lang.reflect.Field initializedField = session.getClass().getDeclaredField("initialized");
-                initializedField.setAccessible(true);
-                initializedField.set(session, true);
-                LOGGER.debug("Successfully set session {} to initialized state via reflection", sessionId);
-            } catch (Exception e) {
-                LOGGER.debug("Strategy 2 failed: {}", e.getMessage());
-            }
-            // Strategy 3: Try to set state field
-            try {
-                final java.lang.reflect.Field stateField = session.getClass().getDeclaredField("state");
-                stateField.setAccessible(true);
-                final Object stateValue = stateField.get(session);
-                if (Objects.nonNull(stateValue) && stateValue.getClass().isEnum()) {
-                    // Try to find INITIALIZED enum value
-                    for (Object enumConstant : stateValue.getClass().getEnumConstants()) {
-                        if (enumConstant.toString().toLowerCase().contains("init") && !enumConstant.toString().toLowerCase().contains("uninit")) {
-                            stateField.set(session, enumConstant);
-                            LOGGER.debug("Successfully set session {} state to {} via reflection", sessionId, enumConstant);
-                            break;
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                LOGGER.debug("Strategy 3 failed: {}", e.getMessage());
-            }
-        } catch (Exception e) {
-            LOGGER.error("Error completing handshake for session {}: {}", sessionId, e.getMessage(), e);
-        }
-    }
-
-    /**
-     * Session transport implementation for Streamable HTTP with proper lifecycle management.
-     * This transport handles the communication between the MCP framework and the Streamable HTTP
-     * protocol. It captures responses from the MCP session and makes them available for
-     * HTTP response correlation.
-     */
+    /** Session transport with request-owned response capture and cancellation. */
     private class StreamableHttpSessionTransport implements McpServerTransport {
 
-        private final String sessionId;
+        private String sessionId;
 
         private volatile boolean closed;
 
         private volatile McpSchema.JSONRPCMessage lastSentMessage;
+
+        private final ConcurrentHashMap<Object, McpSchema.JSONRPCMessage> responses = new ConcurrentHashMap<>();
+
+        private final Map<Object, PendingResponse> pendingResponses = new ConcurrentHashMap<>();
 
         private volatile boolean responseReady;
 
@@ -924,6 +929,19 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
         }
 
         /**
+         * Sets the session ID to match the MCP server session's ID.
+         * This ensures the transport's sessionId is consistent with the key used
+         * to store the session in {@code sessions} and {@code sessionTransports},
+         * so that {@link #close()} and {@link #closeGracefully()} correctly
+         * remove the session.
+         *
+         * @param sessionId the session identifier to use
+         */
+        public void setSessionId(final String sessionId) {
+            this.sessionId = sessionId;
+        }
+
+        /**
          * Gets the last message sent through this transport.
          * This is used for Streamable HTTP response correlation, allowing the
          * transport provider to capture and return responses sent by the MCP framework.
@@ -931,6 +949,20 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
          * @return the last sent message, or null if no message has been sent
          */
         public McpSchema.JSONRPCMessage getLastSentMessage() {
+            return lastSentMessage;
+        }
+
+        /**
+         * Gets the response message captured for the given message id, falling back
+         * to the last sent message when no id-based correlation is available.
+         *
+         * @param messageId the JSON-RPC message id to look up
+         * @return the correlated response, or null if none has been captured
+         */
+        public McpSchema.JSONRPCMessage getLastSentMessage(final Object messageId) {
+            if (Objects.nonNull(messageId)) {
+                return responses.get(messageId);
+            }
             return lastSentMessage;
         }
 
@@ -943,43 +975,88 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
             return responseReady;
         }
 
+        public boolean isResponseReady(final Object messageId) {
+            return Objects.nonNull(messageId) && responses.containsKey(messageId);
+        }
+
+        public McpSchema.JSONRPCMessage getResponse(final Object messageId) {
+            return responses.get(messageId);
+        }
+
+        private synchronized PendingResponse registerRequest(final Object messageId) {
+            if (closed) {
+                throw new IllegalStateException("MCP session is closed");
+            }
+            if (pendingResponses.containsKey(messageId)) {
+                return null;
+            }
+            final PendingResponse pending = new PendingResponse(messageId);
+            pendingResponses.put(messageId, pending);
+            return pending;
+        }
+
+        private synchronized McpSchema.JSONRPCMessage getRequestResponse(final PendingResponse pending) {
+            if (closed || pendingResponses.get(pending.messageId) != pending) {
+                throw new IllegalStateException("MCP request is no longer active");
+            }
+            return pending.response;
+        }
+
+        private synchronized void finishRequest(final PendingResponse pending) {
+            pendingResponses.remove(pending.messageId, pending);
+            pending.response = null;
+        }
+
+        private void closeRequests() {
+            final List<PendingResponse> pending;
+            synchronized (this) {
+                closed = true;
+                pending = List.copyOf(pendingResponses.values());
+                pendingResponses.clear();
+                pending.forEach(response -> response.response = null);
+                resetCapturedMessage();
+            }
+            // Signal outside the lock: cancellation can execute arbitrary handler cleanup.
+            pending.forEach(response -> response.closed.tryEmitEmpty());
+        }
+
         @Override
         public Mono<Void> sendMessage(final McpSchema.JSONRPCMessage message) {
-            if (!closed) {
-                this.lastSentMessage = message;
-                this.responseReady = true;
-                LOGGER.debug("Captured response message for session: {}", sessionId);
-            }
-            return Mono.empty();
-        }
-
-        @Override
-        public <T> T unmarshalFrom(final Object data, final TypeReference<T> typeRef) {
-            try {
-                return new ObjectMapper().convertValue(data, typeRef);
-            } catch (Exception e) {
-                throw Exceptions.propagate(e);
-            }
-        }
-
-        @Override
-        public Mono<Void> closeGracefully() {
-            return Mono.fromRunnable(() -> {
-                if (!closed) {
-                    closed = true;
-                    removeSession(sessionId);
-                    LOGGER.debug("Session transport closed gracefully: {}", sessionId);
+            return Mono.deferContextual(context -> {
+                synchronized (this) {
+                    if (closed) {
+                        return Mono.empty();
+                    }
+                    final PendingResponse pending = context.getOrDefault(REQUEST_RESPONSE_CONTEXT_KEY, null);
+                    if (Objects.nonNull(pending)) {
+                        if (pendingResponses.get(pending.messageId) == pending && message instanceof McpSchema.JSONRPCResponse response
+                                && Objects.equals(pending.messageId, response.id())) {
+                            pending.response = message;
+                        }
+                    } else if (message instanceof McpSchema.JSONRPCResponse response && BACKEND_INITIALIZE_ID.equals(response.id())) {
+                        // Only the internal handshake uses the session-level compatibility slots.
+                        this.lastSentMessage = message;
+                        responses.put(response.id(), message);
+                        this.responseReady = true;
+                    }
                 }
+                return Mono.empty();
             });
         }
 
         @Override
+        public <T> T unmarshalFrom(final Object data, final TypeRef<T> typeRef) {
+            return jsonMapper.convertValue(data, typeRef);
+        }
+
+        @Override
+        public Mono<Void> closeGracefully() {
+            return Mono.fromRunnable(() -> removeSession(sessionId));
+        }
+
+        @Override
         public void close() {
-            if (!closed) {
-                closed = true;
-                removeSession(sessionId);
-                LOGGER.debug("Session transport closed immediately: {}", sessionId);
-            }
+            removeSession(sessionId);
         }
 
         /**
@@ -987,9 +1064,22 @@ public class ShenyuStreamableHttpServerTransportProvider implements McpServerTra
          * business request is not confused with the internal initialize handshake that
          * is executed during short-reconnect or temporary session creation.
          */
-        public void resetCapturedMessage() {
+        public synchronized void resetCapturedMessage() {
+            this.responses.clear();
             this.lastSentMessage = null;
             this.responseReady = false;
+        }
+
+        /**
+         * Clears the response captured for the given message id, leaving the
+         * last-sent-message slot used by the initialization handshake intact.
+         *
+         * @param messageId the JSON-RPC message id whose captured response should be removed
+         */
+        public void resetCapturedMessage(final Object messageId) {
+            if (Objects.nonNull(messageId)) {
+                this.responses.remove(messageId);
+            }
         }
     }
 

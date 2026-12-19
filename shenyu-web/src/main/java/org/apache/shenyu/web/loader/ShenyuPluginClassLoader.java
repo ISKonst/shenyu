@@ -20,6 +20,7 @@ package org.apache.shenyu.web.loader;
 import org.apache.shenyu.plugin.api.ShenyuPlugin;
 import org.apache.shenyu.plugin.api.utils.SpringBeanUtils;
 import org.apache.shenyu.plugin.base.handler.PluginDataHandler;
+import org.apache.shenyu.spi.ExtensionLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.config.BeanDefinition;
@@ -31,13 +32,21 @@ import java.io.ByteArrayInputStream;
 import java.io.Closeable;
 import java.io.InputStream;
 import java.lang.annotation.Annotation;
-import java.util.List;
+import java.net.MalformedURLException;
+import java.net.URL;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.Objects;
+import java.util.Set;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -45,6 +54,8 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public final class ShenyuPluginClassLoader extends ClassLoader implements Closeable {
     private static final Logger LOG = LoggerFactory.getLogger(ShenyuPluginClassLoader.class);
+
+    private static final AtomicLong GENERATION = new AtomicLong();
 
     static {
         registerAsParallelCapable();
@@ -55,6 +66,12 @@ public final class ShenyuPluginClassLoader extends ClassLoader implements Closea
     private final Map<String, Class<?>> classCache = new ConcurrentHashMap<>();
 
     private final Map<String, byte[]> resourceCache = new ConcurrentHashMap<>();
+
+    private final Set<String> registeredBeanNames = ConcurrentHashMap.newKeySet();
+
+    private final long generation = GENERATION.incrementAndGet();
+
+    private final Set<String> loadedPluginNames = ConcurrentHashMap.newKeySet();
 
     private final PluginJarParser.PluginJar pluginJar;
 
@@ -90,7 +107,11 @@ public final class ShenyuPluginClassLoader extends ClassLoader implements Closea
             try {
                 instance = getOrCreateSpringBean(className);
                 if (Objects.nonNull(instance)) {
-                    results.add(buildResult(instance));
+                    ShenyuLoaderResult result = buildResult(instance);
+                    results.add(result);
+                    if (Objects.nonNull(result.getShenyuPlugin())) {
+                        loadedPluginNames.add(result.getShenyuPlugin().named());
+                    }
                     LOG.info("The class successfully loaded into a upload-Jar-plugin {} is registered as a spring bean", className);
                 }
             } catch (ClassNotFoundException | IllegalAccessException | InstantiationException e) {
@@ -112,6 +133,39 @@ public final class ShenyuPluginClassLoader extends ClassLoader implements Closea
             return new ByteArrayInputStream(bytes);
         }
         return super.getResourceAsStream(name);
+    }
+
+    @Override
+    protected URL findResource(final String name) {
+        byte[] bytes = pluginJar.getResourceMap().get(name);
+        if (Objects.isNull(bytes)) {
+            return null;
+        }
+        try {
+            return new URL(null, "memory:" + System.identityHashCode(this) + "/" + name, new URLStreamHandler() {
+                @Override
+                protected URLConnection openConnection(final URL url) {
+                    return new URLConnection(url) {
+                        @Override
+                        public void connect() {
+                        }
+
+                        @Override
+                        public InputStream getInputStream() {
+                            return new ByteArrayInputStream(bytes);
+                        }
+                    };
+                }
+            });
+        } catch (MalformedURLException ex) {
+            throw new IllegalStateException("Unable to expose plugin resource " + name, ex);
+        }
+    }
+
+    @Override
+    protected Enumeration<URL> findResources(final String name) {
+        URL resource = findResource(name);
+        return Objects.isNull(resource) ? Collections.emptyEnumeration() : Collections.enumeration(Collections.singleton(resource));
     }
 
     @Override
@@ -140,23 +194,25 @@ public final class ShenyuPluginClassLoader extends ClassLoader implements Closea
 
     @Override
     public void close() {
-        Set<String> clazzNames = pluginJar.getClazzMap().keySet();
-        for (String clazzName : clazzNames) {
-            SpringBeanUtils.getInstance().destroyBean(clazzName);
+        ExtensionLoader.removeExtensionLoaders(this);
+        for (String beanName : registeredBeanNames) {
+            SpringBeanUtils.getInstance().destroyBeanByName(beanName);
         }
+        registeredBeanNames.clear();
     }
 
     private <T> T getOrCreateSpringBean(final String className) throws ClassNotFoundException, IllegalAccessException, InstantiationException {
-        if (SpringBeanUtils.getInstance().existBean(className)) {
-            T inst = SpringBeanUtils.getInstance().getBeanByClassName(className);
+        String beanName = getPluginBeanName(className);
+        if (SpringBeanUtils.getInstance().existBeanByName(beanName)) {
+            T inst = SpringBeanUtils.getInstance().getBeanByName(beanName);
             // if the class is loaded by other classloader, then reload it
-            if (!isLoadedByOtherClassLoader(inst)) {
+            if (Objects.nonNull(inst) && !isLoadedByOtherClassLoader(inst)) {
                 return inst;
             }
         }
         lock.lock();
         try {
-            T inst = SpringBeanUtils.getInstance().getBeanByClassName(className);
+            T inst = SpringBeanUtils.getInstance().getBeanByName(beanName);
             if (Objects.isNull(inst) || isLoadedByOtherClassLoader(inst)) {
                 Class<?> clazz = Class.forName(className, false, this);
                 //Exclude ShenyuPlugin subclass and PluginDataHandler subclass
@@ -173,8 +229,9 @@ public final class ShenyuPluginClassLoader extends ClassLoader implements Closea
                     beanDefinition.setBeanClassName(className);
                     beanDefinition.setAutowireCandidate(true);
                     beanDefinition.setRole(BeanDefinition.ROLE_INFRASTRUCTURE);
-                    String beanName = SpringBeanUtils.getInstance().registerBean(beanDefinition, this);
-                    inst = SpringBeanUtils.getInstance().getBeanByClassName(beanName);
+                    SpringBeanUtils.getInstance().registerBean(beanName, beanDefinition, this);
+                    registeredBeanNames.add(beanName);
+                    inst = SpringBeanUtils.getInstance().getBeanByName(beanName);
                 }
             }
             return inst;
@@ -192,6 +249,11 @@ public final class ShenyuPluginClassLoader extends ClassLoader implements Closea
      */
     private <T> boolean isLoadedByOtherClassLoader(final T inst) {
         return !inst.getClass().getClassLoader().equals(this);
+    }
+
+    String getPluginBeanName(final String className) {
+        String pluginKey = Optional.ofNullable(pluginJar.getAbsolutePath()).orElse(pluginJar.getJarKey());
+        return pluginKey + "#" + generation + "#" + className;
     }
 
     private ShenyuLoaderResult buildResult(final Object instance) {
@@ -215,7 +277,16 @@ public final class ShenyuPluginClassLoader extends ClassLoader implements Closea
      * @return boolean
      */
     public boolean compareVersion(final String version) {
-        return pluginJar.getVersion().equals(version);
+        return Objects.equals(pluginJar.getVersion(), version);
+    }
+
+    /**
+     * Get loaded plugin names.
+     *
+     * @return loaded plugin names
+     */
+    public Set<String> getLoadedPluginNames() {
+        return Set.copyOf(loadedPluginNames);
     }
 
 }

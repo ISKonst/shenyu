@@ -19,7 +19,6 @@ package org.apache.shenyu.plugin.grpc;
 
 import io.grpc.CallOptions;
 import io.grpc.Context;
-import io.grpc.MethodDescriptor;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.dto.MetaData;
@@ -29,7 +28,6 @@ import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.enums.ResultEnum;
 import org.apache.shenyu.common.enums.RpcTypeEnum;
 import org.apache.shenyu.common.exception.ShenyuException;
-import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
 import org.apache.shenyu.plugin.api.context.ShenyuContext;
 import org.apache.shenyu.plugin.api.result.ShenyuResultEnum;
@@ -37,7 +35,9 @@ import org.apache.shenyu.plugin.api.result.ShenyuResultWrap;
 import org.apache.shenyu.plugin.api.utils.RequestUrlUtils;
 import org.apache.shenyu.plugin.api.utils.WebFluxResultUtils;
 import org.apache.shenyu.plugin.base.AbstractShenyuPlugin;
+import org.apache.shenyu.plugin.grpc.cache.ApplicationConfigCache;
 import org.apache.shenyu.plugin.grpc.cache.GrpcClientCache;
+import org.apache.shenyu.plugin.grpc.cache.GrpcExtInfo;
 import org.apache.shenyu.plugin.grpc.client.ShenyuGrpcClient;
 import org.apache.shenyu.plugin.grpc.context.GrpcConstants;
 import org.apache.shenyu.plugin.grpc.proto.ShenyuGrpcResponse;
@@ -47,6 +47,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -87,31 +89,50 @@ public class GrpcPlugin extends AbstractShenyuPlugin {
             return WebFluxResultUtils.result(exchange, error);
         }
 
-        final ShenyuGrpcClient client = GrpcClientCache.getGrpcClient(selector.getId());
+        return Mono.defer(() -> invoke(exchange, chain, selector, rule, metaData));
+    }
+
+    private Mono<Void> invoke(final ServerWebExchange exchange, final ShenyuPluginChain chain, final SelectorData selector,
+                              final RuleData rule, final MetaData metaData) {
+        ShenyuGrpcClient client = GrpcClientCache.getGrpcClient(selector.getId());
         if (Objects.isNull(client)) {
             exchange.getResponse().setStatusCode(HttpStatus.INTERNAL_SERVER_ERROR);
             Object error = ShenyuResultWrap.error(exchange, ShenyuResultEnum.GRPC_CLIENT_NULL);
             return WebFluxResultUtils.result(exchange, error);
         }
-        // load balance context
-        Context.current().withValue(GrpcConstants.GRPC_SELECTOR_ID, selector.getId()).attach();
-        Context.current().withValue(GrpcConstants.GRPC_RULE_ID, rule.getId()).attach();
-        Context.current().withValue(GrpcConstants.GRPC_REMOTE_ADDRESS,
-                Objects.requireNonNull(exchange.getRequest().getRemoteAddress()).getAddress().getHostAddress()).attach();
 
-        GrpcExtInfo extInfo = GsonUtils.getGson().fromJson(metaData.getRpcExt(), GrpcExtInfo.class);
-        CallOptions callOptions = CallOptions.DEFAULT.withDeadlineAfter(extInfo.timeout, TimeUnit.MILLISECONDS);
+        GrpcExtInfo extInfo = ApplicationConfigCache.getInstance().obtainGrpcExtInfo(metaData);
+        CallOptions callOptions = CallOptions.DEFAULT.withDeadlineAfter(extInfo.getTimeout(), TimeUnit.MILLISECONDS)
+                .withOption(GrpcConstants.GRPC_SELECTOR_ID_OPTION, StringUtils.defaultString(selector.getId()))
+                .withOption(GrpcConstants.GRPC_RULE_ID_OPTION, StringUtils.defaultString(rule.getId()))
+                .withOption(GrpcConstants.GRPC_REMOTE_ADDRESS_OPTION,
+                        Optional.ofNullable(exchange.getRequest().getRemoteAddress())
+                                .map(InetSocketAddress::getAddress)
+                                .map(InetAddress::getHostAddress)
+                                .orElse(StringUtils.EMPTY));
+        Context context = invocationContext(exchange);
+        Context previous = context.attach();
+        CompletableFuture<ShenyuGrpcResponse> result;
+        try {
+            result = client.call(metaData, callOptions, exchange.getAttribute(Constants.PARAM_TRANSFORM), extInfo.getMethodType());
+        } finally {
+            context.detach(previous);
+        }
+
+        return Mono.fromFuture(result)
+                .doOnNext(response -> {
+                    exchange.getAttributes().put(Constants.RPC_RESULT, response.getResults());
+                    exchange.getAttributes().put(Constants.CLIENT_RESPONSE_RESULT_TYPE, ResultEnum.SUCCESS.getName());
+                })
+                .onErrorMap(ShenyuException::new)
+                .then(Mono.defer(() -> chain.execute(exchange)));
+    }
+
+    private Context invocationContext(final ServerWebExchange exchange) {
+        Context context = Context.current();
         Map<String, Map<String, String>> rpcContext = exchange.getAttribute(Constants.GENERAL_CONTEXT);
-        Optional.ofNullable(rpcContext).map(context -> context.get(PluginEnum.GRPC.getName())).ifPresent(
-            context -> Context.current().withValue(RPC_CONTEXT_KEY, context).attach());
-        CompletableFuture<ShenyuGrpcResponse> result = client.call(metaData, callOptions, param, extInfo.methodType);
-        Context.current().detach(Context.ROOT);
-
-        return Mono.fromFuture(result.thenApply(ret -> {
-            exchange.getAttributes().put(Constants.RPC_RESULT, ret.getResults());
-            exchange.getAttributes().put(Constants.CLIENT_RESPONSE_RESULT_TYPE, ResultEnum.SUCCESS.getName());
-            return ret;
-        })).onErrorMap(ShenyuException::new).then(chain.execute(exchange));
+        return Optional.ofNullable(rpcContext).map(values -> values.get(PluginEnum.GRPC.getName()))
+                .map(values -> context.withValue(RPC_CONTEXT_KEY, values)).orElse(context);
     }
 
     /**
@@ -154,31 +175,5 @@ public class GrpcPlugin extends AbstractShenyuPlugin {
     @Override
     protected Mono<Void> handleRuleIfNull(final String pluginName, final ServerWebExchange exchange, final ShenyuPluginChain chain) {
         return WebFluxResultUtils.noRuleResult(pluginName, exchange);
-    }
-
-    /**
-     * The GrpcExt.
-     */
-    static class GrpcExtInfo {
-
-        private Integer timeout = 5000;
-
-        private MethodDescriptor.MethodType methodType;
-
-        public Integer getTimeout() {
-            return timeout;
-        }
-
-        public void setTimeout(final Integer timeout) {
-            this.timeout = timeout;
-        }
-
-        public MethodDescriptor.MethodType getMethodType() {
-            return methodType;
-        }
-
-        public void setMethodType(final MethodDescriptor.MethodType methodType) {
-            this.methodType = methodType;
-        }
     }
 }

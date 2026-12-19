@@ -33,6 +33,7 @@ import org.apache.shenyu.common.exception.ShenyuException;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.sync.data.api.AuthDataSubscriber;
 import org.apache.shenyu.sync.data.api.DiscoveryUpstreamDataSubscriber;
+import org.apache.shenyu.sync.data.api.DiscoveryUpstreamKey;
 import org.apache.shenyu.sync.data.api.MetaDataSubscriber;
 import org.apache.shenyu.sync.data.api.PluginDataSubscriber;
 import org.apache.shenyu.sync.data.api.ProxySelectorDataSubscriber;
@@ -40,6 +41,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
 
@@ -50,6 +52,18 @@ import java.util.function.Consumer;
 public abstract class AbstractNodeDataSyncService {
 
     private static final Logger LOG = LoggerFactory.getLogger(AbstractNodeDataSyncService.class);
+
+    /**
+     * Removal key layout {@code namespace.selector.pluginName.selectorId}:
+     * a valid selector removal key carries at least this many segments.
+     */
+    private static final int MIN_SELECTOR_KEY_SEGMENTS = 4;
+
+    /**
+     * Removal key layout {@code namespace.rule.pluginName.selectorId.ruleId}:
+     * a valid rule removal key carries at least this many segments.
+     */
+    private static final int MIN_RULE_KEY_SEGMENTS = 5;
 
     private final ChangeData changeData;
 
@@ -215,10 +229,30 @@ public abstract class AbstractNodeDataSyncService {
                 .flatMap(data -> Optional.ofNullable(pluginDataSubscriber)).ifPresent(e -> e.onSubscribe(pluginData));
     }
 
-    protected void unCachePluginData(final String pluginName) {
+    protected void unCachePluginData(final String removeKey) {
+        final String[] pluginKeys = StringUtils.split(removeKey, DefaultNodeConstants.JOIN_POINT);
+        if (Objects.isNull(pluginKeys) || pluginKeys.length < 3) {
+            LOG.warn("AbstractNodeDataSyncService invalid plugin data remove key: {}", removeKey);
+            return;
+        }
         final PluginData data = new PluginData();
-        data.setName(pluginName);
+        data.setName(pluginKeys[2]);
         Optional.ofNullable(pluginDataSubscriber).ifPresent(e -> e.unSubscribe(data));
+        removeListener(removeKey);
+        // watcherPlugin also registered three per-plugin list listeners for this plugin;
+        // the plugin is gone, so those listeners must go with it. Per-selector and
+        // per-rule listeners registered *from* those lists are assumed to be removed by
+        // their own cascaded child-delete events; the rule-list listener of a selector
+        // whose rules were all deleted before the selector itself is a known residual
+        // and is cleaned up by the selector removal below.
+        final String namespace = pluginKeys[0];
+        final String pluginName = pluginKeys[2];
+        removeListener(namespace + DefaultNodeConstants.JOIN_POINT + changeData.getSelectorDataId()
+                + DefaultNodeConstants.JOIN_POINT + pluginName + DefaultNodeConstants.POINT_LIST);
+        removeListener(namespace + DefaultNodeConstants.JOIN_POINT + NacosPathConstants.PROXY_SELECTOR_DATA_ID
+                + DefaultNodeConstants.JOIN_POINT + pluginName + DefaultNodeConstants.POINT_LIST);
+        removeListener(namespace + DefaultNodeConstants.JOIN_POINT + NacosPathConstants.DISCOVERY_DATA_ID
+                + DefaultNodeConstants.JOIN_POINT + pluginName + DefaultNodeConstants.POINT_LIST);
     }
 
     protected void cacheSelectorData(final String dataString) {
@@ -228,12 +262,21 @@ public abstract class AbstractNodeDataSyncService {
     }
 
     protected void unCacheSelectorData(final String removeKey) {
+        final String[] selectorKeys = StringUtils.split(removeKey, DefaultNodeConstants.JOIN_POINT);
+        if (Objects.isNull(selectorKeys) || selectorKeys.length < MIN_SELECTOR_KEY_SEGMENTS) {
+            LOG.warn("AbstractNodeDataSyncService invalid selector data remove key: {}", removeKey);
+            return;
+        }
         final SelectorData selectorData = new SelectorData();
-        final String[] ruleKeys = StringUtils.split(removeKey, DefaultNodeConstants.JOIN_POINT);
-        selectorData.setPluginName(ruleKeys[2]);
-        selectorData.setId(ruleKeys[3]);
+        selectorData.setPluginName(selectorKeys[2]);
+        selectorData.setId(selectorKeys[3]);
         Optional.ofNullable(pluginDataSubscriber).ifPresent(e -> e.unSelectorSubscribe(selectorData));
         removeListener(removeKey);
+        // watcherSelector also registered the rule list listener for this selector;
+        // a deleted selector leaves it behind, so it goes together with the selector key
+        removeListener(selectorKeys[0] + DefaultNodeConstants.JOIN_POINT + changeData.getRuleDataId()
+                + DefaultNodeConstants.JOIN_POINT + selectorKeys[2] + DefaultNodeConstants.JOIN_POINT
+                + selectorKeys[3] + DefaultNodeConstants.POINT_LIST);
     }
 
     protected void cacheRuleData(final String dataString) {
@@ -243,8 +286,12 @@ public abstract class AbstractNodeDataSyncService {
     }
 
     protected void unCacheRuleData(final String removeKey) {
-        final RuleData ruleData = new RuleData();
         final String[] ruleKeys = StringUtils.split(removeKey, DefaultNodeConstants.JOIN_POINT);
+        if (Objects.isNull(ruleKeys) || ruleKeys.length < MIN_RULE_KEY_SEGMENTS) {
+            LOG.warn("AbstractNodeDataSyncService invalid rule data remove key: {}", removeKey);
+            return;
+        }
+        final RuleData ruleData = new RuleData();
         ruleData.setPluginName(ruleKeys[2]);
         ruleData.setSelectorId(ruleKeys[3]);
         ruleData.setId(ruleKeys[4]);
@@ -259,9 +306,13 @@ public abstract class AbstractNodeDataSyncService {
     }
 
     protected void unCacheAuthData(final String removeKey) {
+        final String[] authKeys = StringUtils.splitPreserveAllTokens(removeKey, DefaultNodeConstants.JOIN_POINT, 3);
+        if (Objects.isNull(authKeys) || authKeys.length < 3 || StringUtils.isAnyEmpty(authKeys)) {
+            LOG.warn("AbstractNodeDataSyncService invalid auth data remove key: {}", removeKey);
+            return;
+        }
         final AppAuthData appAuthData = new AppAuthData();
-        final String[] ruleKeys = StringUtils.split(removeKey, DefaultNodeConstants.JOIN_POINT);
-        appAuthData.setAppKey(ruleKeys[1]);
+        appAuthData.setAppKey(authKeys[2]);
         authDataSubscribers.forEach(e -> e.unSubscribe(appAuthData));
         removeListener(removeKey);
     }
@@ -273,9 +324,13 @@ public abstract class AbstractNodeDataSyncService {
     }
 
     protected void unCacheMetaData(final String removeKey) {
+        final String[] metaKeys = StringUtils.split(removeKey, DefaultNodeConstants.JOIN_POINT);
+        if (Objects.isNull(metaKeys) || metaKeys.length < 3) {
+            LOG.warn("AbstractNodeDataSyncService invalid meta data remove key: {}", removeKey);
+            return;
+        }
         final MetaData metaData = new MetaData();
-        final String[] ruleKeys = StringUtils.split(removeKey, DefaultNodeConstants.JOIN_POINT);
-        metaData.setId(ruleKeys[1]);
+        metaData.setId(metaKeys[2]);
         metaDataSubscribers.forEach(e -> e.unSubscribe(metaData));
         removeListener(removeKey);
     }
@@ -287,10 +342,14 @@ public abstract class AbstractNodeDataSyncService {
     }
 
     protected void unCacheProxySelectorData(final String removeKey) {
-        ProxySelectorData proxySelectorData = new ProxySelectorData();
         final String[] proxySelectorKeys = StringUtils.split(removeKey, DefaultNodeConstants.JOIN_POINT);
-        proxySelectorData.setPluginName(proxySelectorKeys[2]);
-        proxySelectorData.setName(proxySelectorKeys[3]);
+        if (Objects.isNull(proxySelectorKeys) || proxySelectorKeys.length < 5) {
+            LOG.warn("AbstractNodeDataSyncService invalid proxy selector data remove key: {}", removeKey);
+            return;
+        }
+        ProxySelectorData proxySelectorData = new ProxySelectorData();
+        proxySelectorData.setPluginName(proxySelectorKeys[3]);
+        proxySelectorData.setId(proxySelectorKeys[4]);
         proxySelectorDataSubscribers.forEach(e -> e.unSubscribe(proxySelectorData));
         removeListener(removeKey);
     }
@@ -302,11 +361,13 @@ public abstract class AbstractNodeDataSyncService {
     }
 
     protected void unCacheDiscoveryUpstreamData(final String removeKey) {
-        DiscoverySyncData proxySelectorData = new DiscoverySyncData();
         final String[] proxySelectorKeys = StringUtils.split(removeKey, DefaultNodeConstants.JOIN_POINT);
-        proxySelectorData.setPluginName(proxySelectorKeys[2]);
-        proxySelectorData.setSelectorId(proxySelectorKeys[3]);
-        discoveryUpstreamDataSubscribers.forEach(e -> e.unSubscribe(proxySelectorData));
+        if (Objects.isNull(proxySelectorKeys) || proxySelectorKeys.length < 4) {
+            LOG.warn("AbstractNodeDataSyncService invalid discovery upstream remove key: {}", removeKey);
+            return;
+        }
+        DiscoveryUpstreamKey key = new DiscoveryUpstreamKey(proxySelectorKeys[2], proxySelectorKeys[3], null);
+        discoveryUpstreamDataSubscribers.forEach(e -> e.unSubscribe(key));
         removeListener(removeKey);
     }
 

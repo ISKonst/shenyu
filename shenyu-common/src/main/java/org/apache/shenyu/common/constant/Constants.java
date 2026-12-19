@@ -17,10 +17,22 @@
 
 package org.apache.shenyu.common.constant;
 
+import org.apache.shenyu.register.common.protocol.RegistrationProtocol;
+
 /**
  * Constants.
  */
 public interface Constants {
+
+    /**
+     * Per-connection Discovery wire capability advertised during the WebSocket handshake.
+     */
+    String X_SHENYU_DISCOVERY_PAYLOAD = "X-Shenyu-Discovery-Payload";
+
+    /**
+     * Version one of the compact Discovery projection.
+     */
+    String COMPACT_DISCOVERY_PAYLOAD_V1 = "compact-v1";
 
     /**
      * The constant Apache SHENYU.
@@ -103,19 +115,9 @@ public interface Constants {
     String RPC_RESULT = "rpc_result";
 
     /**
-     * The constant MOTAN_RPC_RESULT.
-     */
-    String MOTAN_RPC_RESULT = "motan_rpc_result";
-
-    /**
      * The constant TARS_RPC_RESULT_EMPTY.
      */
     String TARS_RPC_RESULT_EMPTY = "tars has not return value!";
-
-    /**
-     * The constant MOTAN_RPC_RESULT_EMPTY.
-     */
-    String MOTAN_RPC_RESULT_EMPTY = "motan has not return value!";
 
     /**
      * The constant CLIENT_RESPONSE_RESULT_TYPE.
@@ -131,6 +133,15 @@ public interface Constants {
      * The constant HTTP_TIME_OUT.
      */
     String HTTP_TIME_OUT = "httpTimeOut";
+
+    /** Divide rule response-body idle timeout snapshot, in milliseconds. */
+    String STREAM_IDLE_TIMEOUT = "streamIdleTimeout";
+
+    /**
+     * The constant HTTP_POOL_GROUP: optional named upstream connection-pool group
+     * chosen by the divide rule handle; absent means the default shared pool.
+     */
+    String HTTP_POOL_GROUP = "httpPoolGroup";
 
     /**
      * The constant HTTP_RETRY.
@@ -153,9 +164,20 @@ public interface Constants {
     String DIVIDE_SELECTOR_ID = "divideSelectorId";
 
     /**
+     * Request-scoped Canary routing observation, independent of retry state.
+     */
+    String SHENYU_CANARY_CONTEXT = "shenyu.canary.context";
+
+    /**
      * Original response Content-Type attribute name.
      */
     String ORIGINAL_RESPONSE_CONTENT_TYPE_ATTR = "original_response_content_type";
+
+    /**
+     * The constant CACHED_REQUEST_BODY.
+     * Used to cache the request body for replay during retry.
+     */
+    String CACHED_REQUEST_BODY = "cachedRequestBody";
 
     /**
      * The constant HTTP_URI.
@@ -166,6 +188,11 @@ public interface Constants {
      * The constant HTTP_DOMAIN.
      */
     String HTTP_DOMAIN = "httpDomain";
+
+    /**
+     * Whether to preserve the raw query when building the upstream HTTP URI.
+     */
+    String PRESERVE_RAW_QUERY = "preserveRawQuery";
 
     /**
      * The constant RPC_PARAM_TRANSFORM.
@@ -539,6 +566,22 @@ public interface Constants {
     String SCHEDULED_TIME_VALUE = "10";
 
     /**
+     * probe mode.
+     */
+    String PROBE_MODE = "probeMode";
+
+    /**
+     * default probe mode value, the admin probes upstreams centrally.
+     */
+    String DEFAULT_PROBE_MODE_VALUE = "central";
+
+    /**
+     * local probe mode value, the admin never penalizes upstreams on its own
+     * probe results and bootstrap-local health checking decides routing eligibility.
+     */
+    String LOCAL_PROBE_MODE_VALUE = "local";
+
+    /**
      * default headerMaxSize value.
      */
     int HEADER_MAX_SIZE = 10240;
@@ -577,6 +620,16 @@ public interface Constants {
      * dubbo load balance from meta data.
      */
     String DUBBO_LOAD_BALANCE = "dubboLoadBalance";
+
+    /**
+     * Marks the logical upstream the gray load balance selected for the current dubbo
+     * attempt. The value is the selected upstream's {@code UpstreamIdentity#hashKey()},
+     * so the consumer-side inflight filter can keep the provider's outstanding count
+     * current without wrapping the invoker (a wrapper would break Dubbo's already-tried
+     * bookkeeping, see #8132). The attachment is local bookkeeping and is removed before
+     * the call reaches the provider.
+     */
+    String DUBBO_INFLIGHT_UPSTREAM_IDENTITY = "shenyuDubboInflightUpstreamIdentity";
 
     /**
      * dubbo serialization protobuf.
@@ -636,7 +689,7 @@ public interface Constants {
     /**
      * When register by http, the meta register path.
      */
-    String META_PATH = "/shenyu-client/register-metadata";
+    String META_PATH = RegistrationProtocol.META_PATH;
 
     /**
      * When register by http, the meta type.
@@ -646,12 +699,12 @@ public interface Constants {
     /**
      * When register by http, the uri path.
      */
-    String URI_PATH = "/shenyu-client/register-uri";
+    String URI_PATH = RegistrationProtocol.URI_PATH;
 
     /**
      * When register by http, the mcpTools path.
      */
-    String MCP_TOOLS_PATH = "/shenyu-client/register-mcp";
+    String MCP_TOOLS_PATH = RegistrationProtocol.MCP_TOOLS_PATH;
 
     /**
      * the constant MCP_TOOLS_TYPE.
@@ -661,12 +714,12 @@ public interface Constants {
     /**
      * When register by http, the uri path.
      */
-    String BEAT_URI_PATH = "/instance/beat";
+    String BEAT_URI_PATH = RegistrationProtocol.BEAT_URI_PATH;
 
     /**
      * When register by http, the offline path.
      */
-    String OFFLINE_PATH = "/shenyu-client/offline";
+    String OFFLINE_PATH = RegistrationProtocol.OFFLINE_PATH;
 
     /**
      * The constant API_DOC_TYPE.
@@ -676,7 +729,7 @@ public interface Constants {
     /**
      * The constant API_DOC_PATH.
      */
-    String API_DOC_PATH = "/shenyu-client/register-apiDoc";
+    String API_DOC_PATH = RegistrationProtocol.API_DOC_PATH;
 
     /**
      * The constant DISCOVERY_CONFIG_TYPE.
@@ -686,12 +739,12 @@ public interface Constants {
     /**
      * The constant DISCOVERY_CONFIG_PATH.
      */
-    String DISCOVERY_CONFIG_PATH = "/shenyu-client/register-discoveryConfig";
+    String DISCOVERY_CONFIG_PATH = RegistrationProtocol.DISCOVERY_CONFIG_PATH;
 
     /**
      * When register by http, the login path.
      */
-    String LOGIN_PATH = "/platform/login";
+    String LOGIN_PATH = RegistrationProtocol.LOGIN_PATH;
 
     /**
      * When register by http, admin username.
@@ -722,6 +775,11 @@ public interface Constants {
      * X-Access-Token.
      */
     String X_ACCESS_TOKEN = "X-Access-Token";
+
+    /**
+     * X-Shenyu-Sync-Token.
+     */
+    String X_SHENYU_SYNC_TOKEN = "X-Shenyu-Sync-Token";
 
     /**
      * X-API-KEY; AI proxy key header.
@@ -821,11 +879,6 @@ public interface Constants {
     String DEFAULT_CLUSTER = "failover";
 
     /**
-     * cache data max size, means map size.
-     */
-    Long LRU_MAP_MAXSIZE = 65536L;
-
-    /**
      * namespace,sush as nacos .
      */
     String NAMESPACE = "namespace";
@@ -881,6 +934,11 @@ public interface Constants {
     String CHAIN_END_TIME = "chainEndTime:";
 
     /**
+     * the trace id of the current request, it is filled by the tracing plugin and read by the logging plugins.
+     */
+    String SHENYU_AGENT_TRACE_ID = "shenyu-agent-trace-id";
+
+    /**
      * ratelimiter plugin metrics.
      */
     String METRICS_RATE_LIMITER = "metricsRateLimiter";
@@ -899,6 +957,16 @@ public interface Constants {
      * Hystrix plugin metrics.
      */
     String METRICS_HYSTRIX = "metricsHystrix";
+
+    /**
+     * Optional server-installed MCP terminal observation callback.
+     */
+    String METRICS_AGENT_MCP_CALL = "metricsAgentMcpCall";
+
+    /**
+     * Optional callback for the initial Canary routing observation.
+     */
+    String METRICS_CANARY = "metricsCanary";
 
     /**
      * The constant shenyu namespace id.
@@ -1016,7 +1084,7 @@ public interface Constants {
     /**
      * Http request retry policy.
      */
-    String HTTP_RETRY_BACK_OFF_SPEC = "default";
+    String HTTP_RETRY_BACK_OFF_SPEC = "httpRetryBackOffSpec";
 
     /**
      * The constant Content.
@@ -1049,6 +1117,11 @@ public interface Constants {
     String COMPLETION_TOKENS = "completion_tokens";
 
     /**
+     * The output tokens reported by the OpenAI Responses protocol, the counterpart of COMPLETION_TOKENS.
+     */
+    String OUTPUT_TOKENS = "output_tokens";
+
+    /**
      * The constant AI_MODEL.
      */
     String AI_MODEL = "ai_model";
@@ -1077,6 +1150,12 @@ public interface Constants {
      * The constant GB.
      */
     String GB = "GB";
+
+    /**
+     * The constant bootTime, JVM start time in epoch millis, used as the boot identity
+     * to correlate instance status reports with metrics, logs and traces.
+     */
+    String BOOT_TIME = "bootTime";
 
     /**
      * String q.

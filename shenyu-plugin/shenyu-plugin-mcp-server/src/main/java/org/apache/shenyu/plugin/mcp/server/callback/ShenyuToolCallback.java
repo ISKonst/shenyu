@@ -18,11 +18,13 @@
 package org.apache.shenyu.plugin.mcp.server.callback;
 
 import com.google.common.collect.Maps;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import io.modelcontextprotocol.server.McpSyncServerExchange;
 import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.dto.MetaData;
+import org.apache.shenyu.common.enums.RpcTypeEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
 import org.apache.shenyu.plugin.api.context.ShenyuContext;
@@ -41,13 +43,16 @@ import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.definition.ToolDefinition;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
 import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.http.server.reactive.ServerHttpResponseDecorator;
 import org.springframework.lang.NonNull;
 import org.springframework.util.Assert;
 import org.springframework.util.StringUtils;
 import org.springframework.web.server.ServerWebExchange;
+import reactor.core.Disposable;
 
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -55,6 +60,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Tool Callback Implementation for Shenyu Gateway MCP Integration.
@@ -91,6 +99,16 @@ public class ShenyuToolCallback implements ToolCallback {
      * Streamable HTTP protocol path indicator.
      */
     private static final String STREAMABLE_HTTP_PATH = "/streamablehttp";
+
+    /**
+     * Prefix used by McpSessionHelper for SDK compatibility failures.
+     */
+    private static final String SDK_COMPATIBILITY_ERROR_PREFIX = "SDK COMPATIBILITY ERROR";
+
+    /**
+     * Regex pattern for template variable interpolation in tool inputs.
+     **/
+    private static final Pattern TEMPLATE_VARIABLE_PATTERN = Pattern.compile("\\{\\{\\.(.*?)\\}\\}");
 
     private final ToolDefinition toolDefinition;
 
@@ -135,7 +153,7 @@ public class ShenyuToolCallback implements ToolCallback {
             final String configStr = extractRequestConfig(shenyuTool);
 
             // Get pre-stored exchange and plugin chain
-            final ServerWebExchange originExchange = getOriginExchange(sessionId);
+            final ServerWebExchange originExchange = getOriginExchange(mcpExchange, sessionId);
             final ShenyuPluginChain chain = getPluginChain(originExchange);
 
             // Execute the tool call through the plugin chain
@@ -206,18 +224,33 @@ public class ShenyuToolCallback implements ToolCallback {
                                    final String sessionId,
                                    final String configStr,
                                    final String input) {
+        return executeToolCall(originExchange, chain, sessionId, configStr, input, DEFAULT_TIMEOUT_SECONDS);
+    }
 
+    String executeToolCall(final ServerWebExchange originExchange,
+                           final ShenyuPluginChain chain,
+                           final String sessionId,
+                           final String configStr,
+                           final String input,
+                           final long timeoutSeconds) {
+
+        final RequestConfigHelper configHelper = new RequestConfigHelper(configStr);
+        final String toolMethod = configHelper.getMethod();
+        final String toolUrl = configHelper.getUrlTemplate();
+        final JsonObject requestTemplate = configHelper.getRequestTemplate();
+        final String toolTimeout = requestTemplate.has("timeout") ? requestTemplate.get("timeout").getAsString() : "default";
         final CompletableFuture<String> responseFuture = new CompletableFuture<>();
         final ServerWebExchange decoratedExchange = buildDecoratedExchange(
                 originExchange, responseFuture, sessionId, configStr, input);
 
-        LOG.debug("Executing plugin chain for session: {}", sessionId);
+        LOG.debug("Executing plugin chain for session: {} (method: {}, url: {}, timeout: {})",
+                sessionId, toolMethod, toolUrl, toolTimeout);
 
         // Check if this is a temporary session that needs cleanup
         final boolean isTemporarySession = sessionId.startsWith("temp_");
 
         // Execute the plugin chain asynchronously
-        chain.execute(decoratedExchange)
+        final Disposable disposable = chain.execute(decoratedExchange)
                 .doOnSubscribe(s -> LOG.debug("Plugin chain subscribed for session: {}", sessionId))
                 .doOnError(e -> {
                     LOG.error("Plugin chain execution failed for session {}: {}", sessionId, e.getMessage(), e);
@@ -225,7 +258,12 @@ public class ShenyuToolCallback implements ToolCallback {
                         responseFuture.completeExceptionally(e);
                     }
                 })
-                .doOnSuccess(v -> LOG.debug("Plugin chain completed successfully for session: {}", sessionId))
+                .doOnSuccess(v -> {
+                    LOG.debug("Plugin chain completed successfully for session: {}", sessionId);
+                    if (!responseFuture.isDone()) {
+                        responseFuture.complete("");
+                    }
+                })
                 .doOnCancel(() -> {
                     LOG.warn("Plugin chain execution cancelled for session: {}", sessionId);
                     if (!responseFuture.isDone()) {
@@ -243,11 +281,15 @@ public class ShenyuToolCallback implements ToolCallback {
 
         // Wait for the response with timeout
         try {
-            final String result = responseFuture.get(DEFAULT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            final String result = responseFuture.get(timeoutSeconds, TimeUnit.SECONDS);
             LOG.debug("Tool call completed successfully for session: {}", sessionId);
             return result;
         } catch (Exception e) {
             LOG.error("Timeout or error waiting for response for session {}: {}", sessionId, e.getMessage(), e);
+
+            if (e instanceof TimeoutException) {
+                disposable.dispose();
+            }
 
             // Ensure cleanup on error for temporary sessions
             if (isTemporarySession) {
@@ -339,12 +381,23 @@ public class ShenyuToolCallback implements ToolCallback {
         final String urlTemplate = configHelper.getUrlTemplate();
         final String method = configHelper.getMethod();
         final boolean argsToJsonBody = configHelper.isArgsToJsonBody();
+        final MediaType contentType = resolveCustomHeaders(requestTemplate, inputJson).getContentType();
+        final boolean formatJsonStrings = Objects.isNull(contentType) || MediaType.APPLICATION_JSON.isCompatibleWith(contentType)
+                || contentType.getSubtype().endsWith("+json");
 
         // Build path and query parameters (no formatting needed for URLs)
         final String path = RequestConfigHelper.buildPath(urlTemplate, argsPosition, inputJson);
 
         // Build body with parameter formatting (only format body parameters that need it)
-        final JsonObject bodyJson = buildFormattedBodyJson(argsToJsonBody, argsPosition, inputJson);
+        JsonObject bodyJson = buildFormattedBodyJson(argsToJsonBody, argsPosition, inputJson, formatJsonStrings);
+        // Fallback: if argsToJsonBody is false but input has content for body methods, use the raw input as body
+        if (!argsToJsonBody && bodyJson.size() == 0 && isRequestBodyMethod(method) && inputJson.size() > 0) {
+            LOG.warn("Using fallback body mapping: argsToJsonBody=false and no body-mapped args, "
+                    + "but method {} expects a request body and inputJson has content. "
+                    + "Using full inputJson as request body. Check tool configuration (urlTemplate={}, argsPosition={}).",
+                    method, urlTemplate, argsPosition);
+            bodyJson = inputJson.deepCopy();
+        }
 
         return new RequestConfig(method, path, bodyJson, requestTemplate, argsToJsonBody, inputJson);
     }
@@ -356,9 +409,10 @@ public class ShenyuToolCallback implements ToolCallback {
      * @param argsToJsonBody whether to convert arguments to JSON body
      * @param argsPosition   the argument position mapping
      * @param inputJson      the input JSON object
+     * @param formatJsonStrings whether stringified JSON values should be parsed
      * @return the constructed body JSON object
      */
-    private JsonObject buildFormattedBodyJson(final boolean argsToJsonBody, final JsonObject argsPosition, final JsonObject inputJson) {
+    private JsonObject buildFormattedBodyJson(final boolean argsToJsonBody, final JsonObject argsPosition, final JsonObject inputJson, final boolean formatJsonStrings) {
         JsonObject bodyJson = new JsonObject();
 
         if (!argsToJsonBody) {
@@ -371,7 +425,7 @@ public class ShenyuToolCallback implements ToolCallback {
                 JsonElement value = inputJson.get(key);
 
                 // Format the value if it's a JSON string that should be parsed
-                JsonElement formattedValue = formatBodyParameterValue(value, key);
+                JsonElement formattedValue = formatJsonStrings ? formatBodyParameterValue(value, key) : value;
 
                 if ("body".equals(position)) {
                     bodyJson.add(key, formattedValue);
@@ -445,10 +499,11 @@ public class ShenyuToolCallback implements ToolCallback {
                 .mutate()
                 .method(HttpMethod.valueOf(requestConfig.getMethod()))
                 .header("sessionId", sessionId)
-                .header("Accept", "application/json");
+                .header("Accept", "application/json")
+                .headers(headers -> headers.remove(HttpHeaders.CONTENT_TYPE));
 
         // Add custom headers from template
-        addCustomHeaders(requestBuilder, requestConfig);
+        requestBuilder.headers(headers -> headers.putAll(resolveCustomHeaders(requestConfig.getRequestTemplate(), requestConfig.getInputJson())));
 
         // Set content type for body methods
         configureContentType(requestBuilder, requestConfig.getMethod());
@@ -460,32 +515,70 @@ public class ShenyuToolCallback implements ToolCallback {
     }
 
     /**
-     * Adds custom headers from the request template to the request builder.
+     * Resolves custom headers from the request template and tool arguments.
      *
-     * @param requestBuilder the request builder
-     * @param requestConfig  the request configuration
+     * @param requestTemplate the request template
+     * @param inputJson the tool arguments
+     * @return resolved custom headers
      */
-    private void addCustomHeaders(final ServerHttpRequest.Builder requestBuilder,
-                                  final RequestConfig requestConfig) {
-        if (requestConfig.getRequestTemplate().has("headers")) {
-            for (final var headerElem : requestConfig.getRequestTemplate().getAsJsonArray("headers")) {
-                final JsonObject headerObj = headerElem.getAsJsonObject();
-                String headerKey = headerObj.get("key").getAsString();
-                String headerValue = headerObj.get("value").getAsString();
-                if (headerValue.contains("{{.")) {
-                    JsonObject inputJson = requestConfig.getInputJson();
-                    if (Objects.nonNull(inputJson)) {
-                        for (String key : inputJson.keySet()) {
-                            if (inputJson.get(key).isJsonPrimitive() && inputJson.get(key).getAsJsonPrimitive().isString()) {
-                                String value = inputJson.get(key).getAsString();
-                                headerValue = headerValue.replace("{{." + key + "}}", value);
-                            }
-                        }
-                    }
+    private HttpHeaders resolveCustomHeaders(final JsonObject requestTemplate, final JsonObject inputJson) {
+        final HttpHeaders headers = new HttpHeaders();
+        if (!requestTemplate.has("headers")) {
+            return headers;
+        }
+
+        JsonArray headersArray = requestTemplate.getAsJsonArray("headers");
+        if (Objects.isNull(headersArray) || headersArray.isEmpty()) {
+            return headers;
+        }
+
+        for (JsonElement headerElem : headersArray) {
+            if (!headerElem.isJsonObject()) {
+                continue;
+            }
+
+            JsonObject headerObj = headerElem.getAsJsonObject();
+            if (!headerObj.has("key") || !headerObj.has("value")
+                    || !headerObj.get("key").isJsonPrimitive() || !headerObj.get("value").isJsonPrimitive()) {
+                continue;
+            }
+
+            String headerKey = headerObj.get("key").getAsString();
+            String headerValue = headerObj.get("value").getAsString();
+
+            // Process template variables if present
+            if (headerValue.contains("{{.") && Objects.nonNull(inputJson)) {
+                headerValue = resolveTemplateVariables(headerValue, inputJson);
+            }
+
+            headers.set(headerKey, headerValue);
+        }
+        return headers;
+    }
+
+    /**
+     * Resolves template variables in the format {{.variableName}} with values from the input JSON.
+     *
+     * @param templateValue the template string containing variables
+     * @param inputJson     the JSON object containing values for substitution
+     * @return the resolved string with variables replaced
+     */
+    private String resolveTemplateVariables(final String templateValue, final JsonObject inputJson) {
+        String result = templateValue;
+        Matcher matcher = TEMPLATE_VARIABLE_PATTERN.matcher(templateValue);
+
+        while (matcher.find()) {
+            String variableName = matcher.group(1);
+            if (inputJson.has(variableName)) {
+                JsonElement element = inputJson.get(variableName);
+                if (element.isJsonPrimitive()) {
+                    String value = element.getAsString();
+                    result = result.replace("{{." + variableName + "}}", value);
                 }
-                requestBuilder.header(headerKey, headerValue);
             }
         }
+
+        return result;
     }
 
     /**
@@ -495,11 +588,15 @@ public class ShenyuToolCallback implements ToolCallback {
      * @param method         the HTTP method
      */
     private void configureContentType(final ServerHttpRequest.Builder requestBuilder, final String method) {
-        if (isRequestBodyMethod(method)) {
-            requestBuilder.header("Content-Type", "application/json");
-        } else {
-            requestBuilder.headers(httpHeaders -> httpHeaders.remove("Content-Type"));
-        }
+        requestBuilder.headers(headers -> {
+            if (isRequestBodyMethod(method)) {
+                if (!headers.containsKey(HttpHeaders.CONTENT_TYPE)) {
+                    headers.setContentType(MediaType.APPLICATION_JSON);
+                }
+            } else {
+                headers.remove(HttpHeaders.CONTENT_TYPE);
+            }
+        });
     }
 
     /**
@@ -513,6 +610,12 @@ public class ShenyuToolCallback implements ToolCallback {
                               final ServerWebExchange originExchange,
                               final String path) {
         try {
+            if (path.startsWith("http://") || path.startsWith("https://")) {
+                // RequestConfigHelper#buildPath can return a complete URL from the tool input;
+                // prefixing the gateway origin would corrupt it
+                requestBuilder.uri(new URI(path));
+                return;
+            }
             final URI oldUri = originExchange.getRequest().getURI();
             final String newUriStr = oldUri.getScheme() + "://" + oldUri.getAuthority() + path;
             requestBuilder.uri(new URI(newUriStr));
@@ -558,9 +661,11 @@ public class ShenyuToolCallback implements ToolCallback {
      */
     private ServerWebExchange handleRequestBody(final ServerWebExchange decoratedExchange,
                                                 final RequestConfig requestConfig) {
-        if (isRequestBodyMethod(requestConfig.getMethod()) && requestConfig.getBodyJson().size() > 0) {
-            return new BodyWriterExchange(decoratedExchange, requestConfig.getBodyJson().toString());
+        if (isRequestBodyMethod(requestConfig.getMethod())
+                && Objects.nonNull(requestConfig.getBodyJson())) {
+            return new BodyWriterExchange(decoratedExchange, requestConfig.getBodyJson());
         }
+        // Methods without a request body keep the existing exchange.
         return decoratedExchange;
     }
 
@@ -586,22 +691,22 @@ public class ShenyuToolCallback implements ToolCallback {
             MetaData metaData = MetaDataCache.getInstance().obtain(configHelper.getUrlTemplate());
             if (Objects.nonNull(metaData) && Boolean.TRUE.equals(metaData.getEnabled())) {
                 decoratedExchange.getAttributes().put(Constants.META_DATA, metaData);
-                shenyuContext.setRpcType(metaData.getRpcType());
             }
-            try {
-                URI uri = new URI(decoratedPath);
-                shenyuContext.setPath(uri.getRawPath());
-            } catch (URISyntaxException ignore) {
-                shenyuContext.setPath(decoratedPath);
-            }
-            Map<String, Object> attributes = decoratedExchange.getAttributes();
-            String contextPath = (String) attributes.get(Constants.CONTEXT_PATH);
-            if (org.apache.commons.lang3.StringUtils.isBlank(contextPath)) {
-                shenyuContext.setRealUrl(decoratedPath);
+
+            // MCP tools are invoked through an internal HTTP request. The response plugin
+            // must therefore select an HTTP MessageWriter rather than an MCP writer.
+            shenyuContext.setRpcType(RpcTypeEnum.HTTP.getName());
+            shenyuContext.setPath(extractRawPath(decoratedPath));
+
+            final Map<String, Object> attributes = decoratedExchange.getAttributes();
+            final String contextPath = (String) attributes.getOrDefault(Constants.CONTEXT_PATH, org.apache.commons.lang3.StringUtils.EMPTY);
+            if (org.apache.commons.lang3.StringUtils.isEmpty(contextPath) || !decoratedPath.startsWith(contextPath)) {
+                shenyuContext.setRealUrl(extractRawPath(decoratedPath));
             } else {
-                String realURI = decoratedPath.substring(contextPath.length());
-                shenyuContext.setRealUrl(realURI);
+                final String realURI = decoratedPath.substring(contextPath.length());
+                shenyuContext.setRealUrl(extractRawPath(realURI));
             }
+
             LOG.debug("Configured RpcType to HTTP for tool call, session: {}", sessionId);
 
             decoratedExchange.getAttributes().put(Constants.CONTEXT, shenyuContext);
@@ -609,6 +714,23 @@ public class ShenyuToolCallback implements ToolCallback {
             // Add MCP tool call markers to prevent loops
             decoratedExchange.getAttributes().put(MCP_TOOL_CALL_ATTR, true);
             decoratedExchange.getAttributes().put(MCP_SESSION_ID_ATTR, sessionId);
+        }
+    }
+
+    /**
+     * Safely extracts raw path from a URI string, falling back to original string on failure.
+     *
+     * @param path the path string to process
+     * @return raw path if URI parsing succeeds, otherwise the original string
+     */
+    private String extractRawPath(final String path) {
+        if (StringUtils.isEmpty(path)) {
+            return path;
+        }
+        try {
+            return new URI(path).getRawPath();
+        } catch (final URISyntaxException e) {
+            return path;
         }
     }
 
@@ -677,30 +799,51 @@ public class ShenyuToolCallback implements ToolCallback {
      *
      * @param mcpExchange the MCP sync server exchange
      * @return the session ID
-     * @throws IllegalStateException if session ID cannot be extracted
+     * @throws IllegalStateException if the session ID is blank or an SDK compatibility issue blocks extraction
+     * @throws IllegalArgumentException if the exchange is missing required session state
      */
     private String extractSessionId(final McpSyncServerExchange mcpExchange) {
-        final String sessionId;
         try {
-            sessionId = McpSessionHelper.getSessionId(mcpExchange);
-        } catch (NoSuchFieldException | IllegalAccessException e) {
-            throw new RuntimeException(e);
+            final String sessionId = McpSessionHelper.getSessionId(mcpExchange);
+            if (StringUtils.hasText(sessionId)) {
+                LOG.debug("Extracted session ID: {}", sessionId);
+                return sessionId;
+            }
+            throw new IllegalStateException("Session ID is empty – it should have been set earlier by handleMessageEndpoint");
+        } catch (RuntimeException e) {
+            if (!isSdkCompatibilityError(e)) {
+                throw e;
+            }
+
+            // Re-throw SDK compatibility errors with additional context.
+            throw new IllegalStateException(
+                    "Failed to extract session ID from MCP exchange. "
+                    + "This may indicate an SDK compatibility issue. "
+                    + "Tested SDK version: " + McpSessionHelper.getSupportedSdkVersion() + ". "
+                    + "Original error: " + e.getMessage(), e);
         }
-        if (StringUtils.hasText(sessionId)) {
-            LOG.debug("Extracted session ID: {}", sessionId);
-            return sessionId;
-        }
-        throw new IllegalStateException("Session ID is empty – it should have been set earlier by handleMessageEndpoint");
+    }
+
+    private boolean isSdkCompatibilityError(final RuntimeException exception) {
+        return exception instanceof IllegalStateException
+                && StringUtils.hasText(exception.getMessage())
+                && exception.getMessage().startsWith(SDK_COMPATIBILITY_ERROR_PREFIX);
     }
 
     /**
-     * Gets the origin ServerWebExchange for the given session ID.
+     * Gets the request-local exchange, falling back to the legacy session holder.
      *
+     * @param mcpExchange the current MCP request exchange
      * @param sessionId the session ID
      * @return the origin ServerWebExchange
      * @throws IllegalStateException if exchange cannot be retrieved
      */
-    private ServerWebExchange getOriginExchange(final String sessionId) {
+    private ServerWebExchange getOriginExchange(final McpSyncServerExchange mcpExchange, final String sessionId) {
+        final Object contextualExchange = Objects.isNull(mcpExchange.transportContext()) ? null
+                : mcpExchange.transportContext().get(McpSessionHelper.SHENYU_EXCHANGE_CONTEXT_KEY);
+        if (contextualExchange instanceof ServerWebExchange exchange) {
+            return exchange;
+        }
         final ServerWebExchange exchange = ShenyuMcpExchangeHolder.get(sessionId);
         if (Objects.nonNull(exchange)) {
             LOG.debug("Found existing exchange for session: {}", sessionId);

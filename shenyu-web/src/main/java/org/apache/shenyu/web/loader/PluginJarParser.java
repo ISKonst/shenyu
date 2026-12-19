@@ -17,6 +17,7 @@
 
 package org.apache.shenyu.web.loader;
 
+import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.common.exception.ShenyuException;
 
 import java.io.ByteArrayInputStream;
@@ -33,6 +34,8 @@ import java.util.jar.JarInputStream;
  * PluginJarParser.
  */
 public class PluginJarParser {
+
+    private static final String MODULE_DESCRIPTOR = "module-info.class";
 
     /**
      * parseJar.
@@ -57,13 +60,13 @@ public class PluginJarParser {
                         byte[] classByteArray = buffer.toByteArray();
                         Properties properties = new Properties();
                         properties.load(new ByteArrayInputStream(classByteArray));
-                        pluginJar.version = properties.get("version").toString();
-                        pluginJar.artifactId = properties.get("artifactId").toString();
-                        pluginJar.groupId = properties.get("groupId").toString();
+                        pluginJar.version = properties.getProperty("version");
+                        pluginJar.artifactId = properties.getProperty("artifactId");
+                        pluginJar.groupId = properties.getProperty("groupId");
                     }
                     continue;
                 }
-                if (!jarEntry.isDirectory() && entryName.endsWith(".class") && !entryName.contains("$")) {
+                if (!jarEntry.isDirectory() && entryName.endsWith(".class") && !isModuleDescriptor(entryName)) {
                     String className = jarEntry.getName().substring(0, entryName.length() - 6).replaceAll("/", ".");
                     pluginJar.clazzMap.put(className, getClassByteArray(jarInputStream));
                 } else {
@@ -73,7 +76,21 @@ public class PluginJarParser {
         } catch (IOException e) {
             throw new ShenyuException("load jar classes find error");
         }
+        if (StringUtils.isAnyBlank(pluginJar.version, pluginJar.artifactId, pluginJar.groupId)) {
+            throw new ShenyuException("plugin jar is missing required Maven metadata: groupId, artifactId and version");
+        }
         return pluginJar;
+    }
+
+    /**
+     * Identify module metadata that must not be loaded as a class.
+     *
+     * @param entryName jar entry name
+     * @return whether the entry is a module descriptor
+     */
+    static boolean isModuleDescriptor(final String entryName) {
+        return MODULE_DESCRIPTOR.equals(entryName)
+                || entryName.startsWith("META-INF/versions/") && entryName.endsWith("/" + MODULE_DESCRIPTOR);
     }
 
     /**

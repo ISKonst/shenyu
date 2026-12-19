@@ -18,6 +18,7 @@
 package org.apache.shenyu.plugin.logging.common.body;
 
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.math.NumberUtils;
 import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.enums.RpcTypeEnum;
 import org.apache.shenyu.common.utils.DateUtils;
@@ -26,9 +27,9 @@ import org.apache.shenyu.plugin.api.result.ShenyuResult;
 import org.apache.shenyu.plugin.api.result.ShenyuResultWrap;
 import org.apache.shenyu.plugin.base.utils.MediaTypeUtils;
 import org.apache.shenyu.plugin.logging.common.collector.LogCollector;
+import org.apache.shenyu.plugin.logging.common.config.GenericGlobalConfig;
 import org.apache.shenyu.plugin.logging.common.constant.GenericLoggingConstant;
 import org.apache.shenyu.plugin.logging.common.entity.ShenyuRequestLog;
-import org.apache.shenyu.plugin.logging.common.utils.LogCollectConfigUtils;
 import org.apache.shenyu.plugin.logging.common.utils.LogCollectUtils;
 import org.apache.shenyu.plugin.logging.desensitize.api.matcher.KeyWordMatch;
 import org.reactivestreams.Publisher;
@@ -45,6 +46,7 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.SignalType;
 import reactor.util.annotation.NonNull;
 
 import java.net.URI;
@@ -52,6 +54,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -76,6 +79,10 @@ public class LoggingServerHttpResponse<L extends ShenyuRequestLog> extends Serve
 
     private final KeyWordMatch keyWordMatch;
 
+    private final int maxResponseBody;
+
+    private final Set<String> maskedHeaders;
+
     /**
      * Constructor LoggingServerHttpResponse.
      *
@@ -83,18 +90,73 @@ public class LoggingServerHttpResponse<L extends ShenyuRequestLog> extends Serve
      * @param logInfo access log
      * @param logCollector LogCollector instance
      * @param desensitized desensitize flag
-     * @param keyWordSet user keyWord set
+     * @param keyWordSet user keyword set
      * @param dataDesensitizeAlg desensitize function
      */
     public LoggingServerHttpResponse(final ServerHttpResponse delegate, final L logInfo,
                                      final LogCollector<L> logCollector, final boolean desensitized,
                                      final Set<String> keyWordSet, final String dataDesensitizeAlg) {
+        this(delegate, logInfo, logCollector, desensitized, new KeyWordMatch(keyWordSet), dataDesensitizeAlg);
+    }
+
+    /**
+     * Constructor LoggingServerHttpResponse.
+     *
+     * @param delegate delegate ServerHttpResponse
+     * @param logInfo access log
+     * @param logCollector LogCollector instance
+     * @param desensitized desensitize flag
+     * @param keyWordMatch compiled keyword matcher
+     * @param dataDesensitizeAlg desensitize function
+     */
+    public LoggingServerHttpResponse(final ServerHttpResponse delegate, final L logInfo,
+                                     final LogCollector<L> logCollector, final boolean desensitized,
+                                     final KeyWordMatch keyWordMatch, final String dataDesensitizeAlg) {
+        this(delegate, logInfo, logCollector, desensitized, keyWordMatch, dataDesensitizeAlg, GenericGlobalConfig.DEFAULT_MAX_RESPONSE_BODY);
+    }
+
+    /**
+     * Create a response decorator using the body limit captured for this request.
+     *
+     * @param delegate delegate response
+     * @param logInfo access log
+     * @param logCollector LogCollector instance
+     * @param desensitized desensitize flag
+     * @param keyWordMatch compiled keyword matcher
+     * @param dataDesensitizeAlg desensitize function
+     * @param maxResponseBody maximum logged response body size in bytes
+     */
+    public LoggingServerHttpResponse(final ServerHttpResponse delegate, final L logInfo,
+                                     final LogCollector<L> logCollector, final boolean desensitized,
+                                     final KeyWordMatch keyWordMatch, final String dataDesensitizeAlg, final int maxResponseBody) {
+        this(delegate, logInfo, logCollector, desensitized, keyWordMatch, dataDesensitizeAlg, maxResponseBody,
+                LogCollectUtils.getMaskedHeaders(new GenericGlobalConfig()));
+    }
+
+    /**
+     * Create a decorator with a captured body limit and header masking policy.
+     *
+     * @param delegate delegate response
+     * @param logInfo access log
+     * @param logCollector collector
+     * @param desensitized keyword masking enabled
+     * @param keyWordMatch keyword matcher
+     * @param dataDesensitizeAlg keyword masking algorithm
+     * @param maxResponseBody body limit
+     * @param maskedHeaders lowercase header names to mask
+     */
+    public LoggingServerHttpResponse(final ServerHttpResponse delegate, final L logInfo,
+                                     final LogCollector<L> logCollector, final boolean desensitized,
+                                     final KeyWordMatch keyWordMatch, final String dataDesensitizeAlg,
+                                     final int maxResponseBody, final Set<String> maskedHeaders) {
         super(delegate);
+        this.maskedHeaders = Set.copyOf(maskedHeaders);
         this.logInfo = logInfo;
         this.logCollector = logCollector;
         this.desensitized = desensitized;
         this.dataDesensitizeAlg = dataDesensitizeAlg;
-        this.keyWordMatch = new KeyWordMatch(keyWordSet);
+        this.keyWordMatch = keyWordMatch;
+        this.maxResponseBody = maxResponseBody;
     }
 
     /**
@@ -118,6 +180,18 @@ public class LoggingServerHttpResponse<L extends ShenyuRequestLog> extends Serve
         return super.writeWith(appendResponse(body));
     }
 
+    @Override
+    @NonNull
+    public Mono<Void> writeAndFlushWith(@NonNull final Publisher<? extends Publisher<? extends DataBuffer>> body) {
+        // Let the delegate flush each group as it arrives. Do not retain a streamed response body.
+        return super.writeAndFlushWith(body).doFinally(signal -> {
+            if (signal == SignalType.ON_COMPLETE) {
+                logInfo.omitRequestBody();
+                logResponse(prepareLog(), null);
+            }
+        });
+    }
+
     /**
      * append response.
      *
@@ -126,18 +200,13 @@ public class LoggingServerHttpResponse<L extends ShenyuRequestLog> extends Serve
      */
     @NonNull
     private Flux<? extends DataBuffer> appendResponse(final Publisher<? extends DataBuffer> body) {
-        ShenyuContext shenyuContext = exchange.getAttribute(Constants.CONTEXT);
-        Objects.requireNonNull(shenyuContext);
-        if (Objects.nonNull(getStatusCode())) {
-            logInfo.setStatus(getStatusCode().value());
-        }
-        logInfo.setResponseHeader(LogCollectUtils.getHeaders(getHeaders()));
-        logInfo.setTraceId(getTraceId());
+        ShenyuContext shenyuContext = prepareLog();
         final MediaType mediaType = exchange.getResponse().getHeaders().getContentType();
         if (MediaTypeUtils.isByteType(mediaType)) {
+            logInfo.setResponseBody("[bytes]");
             return Flux.from(body).doFinally(signal -> logResponse(shenyuContext, null));
         }
-        BodyWriter writer = new BodyWriter();
+        BodyWriter writer = new BodyWriter(maxResponseBody);
         return Flux.from(body).doOnNext(buffer -> {
             if (LogCollectUtils.isNotBinaryType(getHeaders())) {
                 try (DataBuffer.ByteBufferIterator bufferIterator = buffer.readableByteBuffers()) {
@@ -147,6 +216,15 @@ public class LoggingServerHttpResponse<L extends ShenyuRequestLog> extends Serve
         }).doFinally(signal -> logResponse(shenyuContext, writer));
     }
 
+    private ShenyuContext prepareLog() {
+        if (Objects.nonNull(getStatusCode())) {
+            logInfo.setStatus(getStatusCode().value());
+        }
+        logInfo.setResponseHeader(() -> LogCollectUtils.getHeaders(getHeaders(), maskedHeaders));
+        logInfo.setTraceId(getTraceId());
+        return Objects.requireNonNull(exchange.getAttribute(Constants.CONTEXT));
+    }
+
     /**
      * record response log.
      *
@@ -154,9 +232,12 @@ public class LoggingServerHttpResponse<L extends ShenyuRequestLog> extends Serve
      * @param writer        bodyWriter
      */
     private void logResponse(final ShenyuContext shenyuContext, final BodyWriter writer) {
-        if (StringUtils.isNotBlank(getHeaders().getFirst(HttpHeaders.CONTENT_LENGTH))) {
-            String size = StringUtils.defaultIfEmpty(getHeaders().getFirst(HttpHeaders.CONTENT_LENGTH), "0");
-            logInfo.setResponseContentLength(Integer.parseInt(size));
+        final List<String> lengths = getHeaders().getOrEmpty(HttpHeaders.CONTENT_LENGTH);
+        final String value = lengths.size() == 1 ? lengths.get(0) : null;
+        // Only a single unsigned decimal length is usable. A parse error in doFinally would drop the access log.
+        final long contentLength = StringUtils.containsOnly(value, "0123456789") ? NumberUtils.toLong(value, -1L) : -1L;
+        if (contentLength >= 0) {
+            logInfo.setResponseContentLength((int) Math.min(contentLength, Integer.MAX_VALUE));
         } else if (Objects.nonNull(writer)) {
             logInfo.setResponseContentLength(writer.size());
         }
@@ -170,13 +251,11 @@ public class LoggingServerHttpResponse<L extends ShenyuRequestLog> extends Serve
             logInfo.setUpstreamIp(getUpstreamIp());
         }
         if (Objects.nonNull(writer)) {
-            int size = writer.size();
-            if (size > 0 && !LogCollectConfigUtils.isResponseBodyTooLarge(size)) {
+            // use the writer's overflow state: size() saturates at Integer.MAX_VALUE
+            if (!writer.isEmpty() && !writer.isLimitExceeded()) {
                 String body = writer.output();
                 logInfo.setResponseBody(body);
             }
-        } else {
-            logInfo.setResponseBody("[bytes]");
         }
 
         // collect log
@@ -227,18 +306,23 @@ public class LoggingServerHttpResponse<L extends ShenyuRequestLog> extends Serve
     /**
      * collect access error.
      *
-     * @param throwable Exception occurred。
+     * @param throwable Exception occurred.
      */
     public void logError(final Throwable throwable) {
         HttpStatusCode httpStatus = HttpStatus.INTERNAL_SERVER_ERROR;
         if (throwable instanceof ResponseStatusException) {
             httpStatus = ((ResponseStatusException) throwable).getStatusCode();
         }
-        logInfo.setStatus(httpStatus.value());
+        final int statusCode = httpStatus.value();
+        logInfo.setStatus(statusCode);
         logInfo.setTraceId(getTraceId());
+        final HttpStatus resolvedStatus = HttpStatus.resolve(statusCode);
+        final String reasonPhrase = Objects.isNull(resolvedStatus)
+                ? String.valueOf(statusCode)
+                : resolvedStatus.getReasonPhrase();
         // Do not collect stack
-        Object result = ShenyuResultWrap.error(exchange, httpStatus.value(),
-                ((HttpStatus) httpStatus).getReasonPhrase(), throwable.getMessage());
+        Object result = ShenyuResultWrap.error(exchange, statusCode,
+                reasonPhrase, throwable.getMessage());
         final ShenyuResult<?> shenyuResult = ShenyuResultWrap.shenyuResult();
         Object resultData = shenyuResult.format(exchange, result);
         final Object responseData = shenyuResult.result(exchange, resultData);
@@ -253,7 +337,7 @@ public class LoggingServerHttpResponse<L extends ShenyuRequestLog> extends Serve
         logInfo.setModule(shenyuContext.getModule());
         long costTime = DateUtils.acquireMillisBetween(shenyuContext.getStartDateTime(), LocalDateTime.now());
         logInfo.setUpstreamResponseTime(costTime);
-        logInfo.setResponseHeader(LogCollectUtils.getHeaders(exchange.getResponse().getHeaders()));
+        logInfo.setResponseHeader(() -> LogCollectUtils.getHeaders(exchange.getResponse().getHeaders(), maskedHeaders));
         logInfo.setRpcType(shenyuContext.getRpcType());
         logInfo.setMethod(shenyuContext.getMethod());
         if (StringUtils.isNotBlank(shenyuContext.getRpcType())) {
@@ -261,7 +345,7 @@ public class LoggingServerHttpResponse<L extends ShenyuRequestLog> extends Serve
         }
 
         int size = bytes.length;
-        if (size > 0 && !LogCollectConfigUtils.isResponseBodyTooLarge(size)) {
+        if (size > 0 && size <= maxResponseBody) {
             String body = new String(bytes, StandardCharsets.UTF_8);
             logInfo.setResponseBody(body);
         }

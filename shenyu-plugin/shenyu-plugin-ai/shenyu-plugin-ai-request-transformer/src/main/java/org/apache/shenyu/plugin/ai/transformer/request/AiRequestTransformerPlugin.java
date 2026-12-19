@@ -17,6 +17,8 @@
 
 package org.apache.shenyu.plugin.ai.transformer.request;
 
+import com.google.gson.JsonElement;
+import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.dto.convert.plugin.AiRequestTransformerConfig;
@@ -30,30 +32,38 @@ import org.apache.shenyu.plugin.ai.transformer.request.cache.ChatClientCache;
 import org.apache.shenyu.plugin.ai.transformer.request.handler.AiRequestTransformerPluginHandler;
 import org.apache.shenyu.plugin.ai.transformer.request.template.AiRequestTransformerTemplate;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
+import org.apache.shenyu.plugin.api.context.ShenyuContext;
 import org.apache.shenyu.plugin.base.AbstractShenyuPlugin;
+import org.apache.shenyu.plugin.base.utils.AiPassthroughPolicy;
 import org.apache.shenyu.plugin.base.utils.CacheKeyUtils;
-import org.apache.shenyu.plugin.base.utils.ServerWebExchangeUtils;
+import org.apache.shenyu.plugin.base.utils.ResponseUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.core.io.buffer.DataBufferFactory;
+import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.http.codec.HttpMessageReader;
+import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.http.server.reactive.ServerHttpRequestDecorator;
 import org.springframework.web.server.ServerWebExchange;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.StringReader;
 import java.io.UnsupportedEncodingException;
+import java.net.URI;
 import java.net.URLEncoder;
-import java.util.List;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -63,12 +73,29 @@ public class AiRequestTransformerPlugin extends AbstractShenyuPlugin {
 
     private static final Logger LOG = LoggerFactory.getLogger(AiRequestTransformerPlugin.class);
 
-    private final List<HttpMessageReader<?>> messageReaders;
+    private static final Pattern REQUEST_LINE_PATTERN = Pattern.compile("^(GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)\\s.*\\sHTTP/1.1$");
+
+    /**
+     * Valid characters of a generated origin-form path component.
+     */
+    private static final Pattern REQUEST_PATH_PATTERN = Pattern.compile("^/[a-zA-Z0-9/_\\-]*$");
+
+    /**
+     * Valid characters of a generated query component: RFC 3986 query syntax (percent-encoded
+     * sequences must be well formed so that the target is always a legal URI reference).
+     */
+    private static final Pattern QUERY_PATTERN = Pattern.compile("^(%[0-9a-fA-F]{2}|[a-zA-Z0-9\\-._~!$&'()*+,;=:@/?])*$");
+
+    /**
+     * Maximum number of request body bytes buffered for the model prompt and for replaying the
+     * original body when the transformation does not apply. A larger body is forwarded untouched
+     * without AI transformation, so the buffer stays bounded.
+     */
+    private static final int MAX_REQUEST_BODY_SIZE_BYTES = 5 * 1024 * 1024;
 
     private final AiModelFactoryRegistry aiModelFactoryRegistry;
 
-    public AiRequestTransformerPlugin(final List<HttpMessageReader<?>> messageReaders, final AiModelFactoryRegistry aiModelFactoryRegistry) {
-        this.messageReaders = messageReaders;
+    public AiRequestTransformerPlugin(final AiModelFactoryRegistry aiModelFactoryRegistry) {
         this.aiModelFactoryRegistry = aiModelFactoryRegistry;
     }
 
@@ -113,33 +140,128 @@ public class AiRequestTransformerPlugin extends AbstractShenyuPlugin {
             client = ChatClientCache.getInstance().init(rule.getId(), aiModel);
         }
 
-        AiRequestTransformerTemplate aiRequestTransformerTemplate = new AiRequestTransformerTemplate(aiRequestTransformerConfig.getContent(), exchange.getRequest());
-        ChatClient finalClient = client;
-        return aiRequestTransformerTemplate.assembleMessage()
-                .flatMap(message -> Mono.fromCallable(() -> finalClient.prompt().user(message).call().content())
-                        .subscribeOn(Schedulers.boundedElastic())
-                        .flatMap(aiResponse -> convertHeader(exchange, aiResponse)
-                                .flatMap(serverWebExchange -> convertBody(serverWebExchange, messageReaders, aiResponse))
-                                    .flatMap(chain::execute)
-                        )
-                );
+        // The declared size is checked before the body is buffered, so an oversized request is
+        // forwarded without transformation instead of being collected in memory.
+        long declaredSize = exchange.getRequest().getHeaders().getContentLength();
+        if (declaredSize > MAX_REQUEST_BODY_SIZE_BYTES) {
+            LOG.warn("AI request transformer skipped: the request body of {} bytes exceeds the {} byte limit",
+                    declaredSize, MAX_REQUEST_BODY_SIZE_BYTES);
+            return chain.execute(exchange);
+        }
 
+        AiPassthroughPolicy.markIncompatible(exchange);
+        ChatClient finalClient = client;
+        AiRequestTransformerConfig finalConfig = aiRequestTransformerConfig;
+        // The inbound body is subscribed once. Its bytes are then replayed through a decorator, so
+        // the model prompt and the fallback path never touch the one-shot network body again.
+        return readRequestBody(exchange.getRequest().getBody())
+                .flatMap(requestBody -> transform(exchange, chain, finalConfig, finalClient, requestBody));
     }
 
-    private static Mono<ServerWebExchange> convertBody(final ServerWebExchange exchange,
-                                                       final List<HttpMessageReader<?>> readers,
-                                                       final String aiResponse) {
+    private Mono<Void> transform(final ServerWebExchange exchange, final ShenyuPluginChain chain,
+                                 final AiRequestTransformerConfig config, final ChatClient client,
+                                 final byte[] requestBody) {
+        ServerWebExchange replayExchange = replayBody(exchange, requestBody);
+        AiRequestTransformerTemplate aiRequestTransformerTemplate =
+                new AiRequestTransformerTemplate(config.getContent(), replayExchange.getRequest());
+        String requestBodyString = new String(requestBody, StandardCharsets.UTF_8);
+        // Recover model, preparation and transformation failures before entering the downstream chain:
+        // re-entering the chain after it has started would resume a partially advanced cursor instead
+        // of replaying the original request. The replay exchange carries the original body intact.
+        return aiRequestTransformerTemplate.assembleMessage(requestBodyString)
+                .flatMap(message -> client.prompt().user(message).stream().content()
+                        .filter(Objects::nonNull)
+                        .collect(StringBuilder::new, StringBuilder::append)
+                        .map(StringBuilder::toString)
+                        .flatMap(aiResponse -> {
+                            LOG.debug("Request rewritten to: {}", aiResponse);
+                            return convertHeader(replayExchange, aiResponse)
+                                    .flatMap(serverWebExchange -> convertBody(serverWebExchange, aiResponse))
+                                    .flatMap(serverWebExchange -> rewriteRequestPath(serverWebExchange, aiResponse));
+                        })
+                )
+                .onErrorResume(throwable -> {
+                    LOG.error("AI request transformation failed, proceeding without AI transformation", throwable);
+                    return Mono.just(replayExchange);
+                })
+                .flatMap(chain::execute);
+    }
+
+    /**
+     * Reads the inbound body once, bounded by {@link #MAX_REQUEST_BODY_SIZE_BYTES}. The joined
+     * buffer is released before the bytes are cached, so no pooled buffer outlives this call.
+     *
+     * @param body the inbound body stream
+     * @return the body bytes, empty when the request has no body
+     */
+    private static Mono<byte[]> readRequestBody(final Flux<DataBuffer> body) {
+        return DataBufferUtils.join(body, MAX_REQUEST_BODY_SIZE_BYTES)
+                .map(dataBuffer -> {
+                    try {
+                        byte[] bytes = new byte[dataBuffer.readableByteCount()];
+                        dataBuffer.read(bytes);
+                        return bytes;
+                    } finally {
+                        DataBufferUtils.release(dataBuffer);
+                    }
+                })
+                .defaultIfEmpty(new byte[0]);
+    }
+
+    /**
+     * Replays the original body from the cached bytes. The original headers are kept because the
+     * body is forwarded unchanged, including its content length.
+     *
+     * @param exchange the exchange to decorate
+     * @param body     the original body bytes
+     * @return an exchange whose request replays the original body
+     */
+    private static ServerWebExchange replayBody(final ServerWebExchange exchange, final byte[] body) {
+        return exchange.mutate().request(bodyRequest(exchange, body, false)).build();
+    }
+
+    private static Mono<ServerWebExchange> convertBody(final ServerWebExchange exchange, final String aiResponse) {
         MediaType mediaType = exchange.getRequest().getHeaders().getContentType();
         if (MediaType.APPLICATION_JSON.isCompatibleWith(mediaType)) {
-            return ServerWebExchangeUtils.rewriteRequestBody(exchange, readers, requestBodyString ->
-                    Mono.just(convertBodyJson(aiResponse)));
+            return replaceBody(exchange, convertBodyJson(aiResponse));
         } else if (MediaType.APPLICATION_FORM_URLENCODED.isCompatibleWith(mediaType)) {
-            return ServerWebExchangeUtils.rewriteRequestBody(exchange, readers, requestBodyString ->
-                    Mono.just(convertBodyFormData(aiResponse)));
+            return replaceBody(exchange, convertBodyFormData(aiResponse));
         } else {
             return Mono.just(exchange);
         }
 
+    }
+
+    /**
+     * Builds the transformed body from the generated content, without reading the inbound body.
+     *
+     * @param exchange  the exchange to rewrite
+     * @param body      the generated body, or null when the model answer has no usable body
+     * @return an exchange carrying the generated body
+     */
+    private static Mono<ServerWebExchange> replaceBody(final ServerWebExchange exchange, final String body) {
+        if (Objects.isNull(body)) {
+            return Mono.error(new IllegalStateException("The model answer does not contain a transformable body"));
+        }
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        // The generated body has a different length, so the original content length no longer applies.
+        return Mono.just(exchange.mutate().request(bodyRequest(exchange, bytes, true)).build());
+    }
+
+    private static ServerHttpRequest bodyRequest(final ServerWebExchange exchange, final byte[] body, final boolean chunked) {
+        ServerHttpRequest request = exchange.getRequest();
+        DataBufferFactory bufferFactory = exchange.getResponse().bufferFactory();
+        return new ServerHttpRequestDecorator(request) {
+            @Override
+            public Flux<DataBuffer> getBody() {
+                return body.length == 0 ? Flux.empty() : Flux.defer(() -> Flux.just(bufferFactory.wrap(body)));
+            }
+
+            @Override
+            public HttpHeaders getHeaders() {
+                return chunked ? ResponseUtils.chunkedHeader(request.getHeaders()) : request.getHeaders();
+            }
+        };
     }
 
     /**
@@ -185,8 +307,8 @@ public class AiRequestTransformerPlugin extends AbstractShenyuPlugin {
         String body = bodyBuilder.toString().trim();
 
         if (body.startsWith("{") && body.endsWith("}") || body.startsWith("[") && body.endsWith("]")) {
-            Map<String, Object> requestBodyMap = GsonUtils.getInstance().convertToMap(body);
-            return GsonUtils.getInstance().toJson(requestBodyMap);
+            GsonUtils.getInstance().fromJson(body, JsonElement.class);
+            return body;
         }
 
         return null;
@@ -211,11 +333,77 @@ public class AiRequestTransformerPlugin extends AbstractShenyuPlugin {
 
     private static Mono<ServerWebExchange> convertHeader(final ServerWebExchange exchange, final String aiResponse) {
         HttpHeaders newHeaders = extractHeadersFromAiResponse(aiResponse);
-        exchange.getRequest().mutate().headers(httpHeaders -> {
+        if (newHeaders.isEmpty()) {
+            return Mono.just(exchange);
+        }
+        ServerHttpRequest mutatedRequest = exchange.getRequest().mutate().headers(httpHeaders -> {
             httpHeaders.clear();
             httpHeaders.putAll(newHeaders);
         }).build();
-        return Mono.just(exchange);
+        return Mono.just(exchange.mutate().request(mutatedRequest).build());
+    }
+
+    private static Mono<ServerWebExchange> rewriteRequestPath(final ServerWebExchange exchange, final String aiResponse) {
+        String newTarget = extractRequestPathFromAiResponse(aiResponse);
+
+        if (Objects.isNull(newTarget) || newTarget.isEmpty()) {
+            return Mono.just(exchange);
+        }
+
+        if (newTarget.contains("..")) {
+            LOG.warn("Detected potential path traversal attempt in extracted path: {} , Will continue to use the original path.", newTarget);
+            return Mono.just(exchange);
+        }
+
+        // The model answers with an origin-form request target, so it may carry a query string.
+        // Validate the path and the query separately, then apply both to the request URI.
+        int queryIndex = newTarget.indexOf('?');
+        String newPath = queryIndex < 0 ? newTarget : newTarget.substring(0, queryIndex);
+        String newQuery = queryIndex < 0 ? null : newTarget.substring(queryIndex + 1);
+
+        if (!newPath.startsWith("/")) {
+            LOG.warn("Extracted path does not start with '/': {} , Will continue to use the original path.", newPath);
+            return Mono.just(exchange);
+        }
+
+        if (!REQUEST_PATH_PATTERN.matcher(newPath).matches()) {
+            LOG.warn("Extracted path contains invalid characters: {}, Will continue to use the original path.", newPath);
+            return Mono.just(exchange);
+        }
+
+        if (Objects.nonNull(newQuery) && !QUERY_PATTERN.matcher(newQuery).matches()) {
+            LOG.warn("Extracted query contains invalid characters: {}, Will continue to use the original path.", newQuery);
+            return Mono.just(exchange);
+        }
+
+        String rewrittenTarget = Objects.isNull(newQuery) ? newPath : newPath + "?" + newQuery;
+
+        LOG.debug("Request path after validation and rewriting: {}", rewrittenTarget);
+
+        ServerHttpRequest originalRequest = exchange.getRequest();
+        URI originalUri = originalRequest.getURI();
+
+        URI newUri = originalUri.resolve(rewrittenTarget);
+
+        ServerHttpRequest newRequest = originalRequest.mutate()
+                .uri(newUri)
+                .build();
+
+        ServerWebExchange newExchange = exchange.mutate()
+                .request(newRequest)
+                .build();
+
+        ShenyuContext context = newExchange.getAttribute(Constants.CONTEXT);
+        if (Objects.nonNull(context)) {
+            String rewrittenPath = newUri.getRawPath();
+            // Preserve an already transformed forwarding path.
+            if (Objects.equals(context.getRealUrl(), context.getPath())) {
+                context.setRealUrl(rewrittenPath);
+            }
+            context.setPath(rewrittenPath);
+        }
+
+        return Mono.just(newExchange);
     }
 
     /**
@@ -231,7 +419,7 @@ public class AiRequestTransformerPlugin extends AbstractShenyuPlugin {
             boolean headerSectionStarted = false;
             while (Objects.nonNull(line = reader.readLine())) {
                 if (!headerSectionStarted) {
-                    if (line.startsWith("HTTP/1.1") || line.matches("^(GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)\\s.*\\sHTTP/1.1$")) {
+                    if (line.startsWith("HTTP/1.1") || REQUEST_LINE_PATTERN.matcher(line).matches()) {
                         headerSectionStarted = true;
                         continue;
                     }
@@ -253,6 +441,27 @@ public class AiRequestTransformerPlugin extends AbstractShenyuPlugin {
         return headers;
     }
 
+    /**
+     * For unit test.
+     */
+    static String extractRequestPathFromAiResponse(final String aiResponse) {
+        if (Objects.isNull(aiResponse) || aiResponse.isEmpty()) {
+            return null;
+        }
+        String[] lines = aiResponse.split("\r?\n");
+        if (lines.length == 0) {
+            return null;
+        }
+
+        String startLine = lines[0].trim();
+        String[] parts = startLine.split(" ");
+        if (parts.length < 2) {
+            return null;
+        }
+
+        return parts[1];
+    }
+
     @Override
     public int getOrder() {
         return PluginEnum.AI_REQUEST_TRANSFORMER.getCode();
@@ -264,4 +473,3 @@ public class AiRequestTransformerPlugin extends AbstractShenyuPlugin {
     }
 
 }
-

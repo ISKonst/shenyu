@@ -17,7 +17,6 @@
 
 package org.apache.shenyu.admin.controller;
 
-import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.admin.aspect.annotation.RestApi;
 import org.apache.shenyu.admin.exception.ValidFailException;
@@ -33,12 +32,12 @@ import org.apache.shenyu.admin.model.result.ShenyuAdminResult;
 import org.apache.shenyu.admin.model.vo.DashboardUserEditVO;
 import org.apache.shenyu.admin.model.vo.DashboardUserVO;
 import org.apache.shenyu.admin.service.DashboardUserService;
+import org.apache.shenyu.admin.service.PasswordHashService;
 import org.apache.shenyu.admin.utils.Assert;
 import org.apache.shenyu.admin.utils.ResultUtil;
 import org.apache.shenyu.admin.utils.SessionUtil;
 import org.apache.shenyu.admin.utils.ShenyuResultMessage;
 import org.apache.shenyu.admin.validation.annotation.Existed;
-import org.apache.shenyu.common.utils.DigestUtils;
 import org.apache.shiro.SecurityUtils;
 import org.apache.shiro.authz.annotation.RequiresPermissions;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -65,9 +64,13 @@ import java.util.Optional;
 public class DashboardUserController {
     
     private final DashboardUserService dashboardUserService;
+
+    private final PasswordHashService passwordHashService;
     
-    public DashboardUserController(final DashboardUserService dashboardUserService) {
+    public DashboardUserController(final DashboardUserService dashboardUserService,
+                                   final PasswordHashService passwordHashService) {
         this.dashboardUserService = dashboardUserService;
+        this.passwordHashService = passwordHashService;
     }
     
     /**
@@ -85,12 +88,8 @@ public class DashboardUserController {
                                                  @RequestParam @NotNull(message = "pageSize not null") final Integer pageSize) {
         CommonPager<DashboardUserVO> commonPager = dashboardUserService.listByPage(new DashboardUserQuery(userName,
                 new PageParameter(currentPage, pageSize)));
-        
-        if (CollectionUtils.isNotEmpty(commonPager.getDataList())) {
-            return ShenyuAdminResult.success(ShenyuResultMessage.QUERY_SUCCESS, commonPager);
-        } else {
-            return ShenyuAdminResult.error(ShenyuResultMessage.DASHBOARD_QUERY_ERROR);
-        }
+
+        return ShenyuAdminResult.success(ShenyuResultMessage.QUERY_SUCCESS, commonPager);
     }
     
     /**
@@ -119,7 +118,7 @@ public class DashboardUserController {
     public ShenyuAdminResult createDashboardUser(@Valid @RequestBody final DashboardUserDTO dashboardUserDTO) {
         return Optional.ofNullable(dashboardUserDTO)
                 .map(item -> {
-                    item.setPassword(DigestUtils.sha512Hex(item.getPassword()));
+                    item.setPassword(passwordHashService.encode(item.getPassword()));
                     Integer createCount = dashboardUserService.createOrUpdate(item);
                     return ShenyuAdminResult.success(ShenyuResultMessage.CREATE_SUCCESS, createCount);
                 })
@@ -141,7 +140,7 @@ public class DashboardUserController {
                                                  @Valid @RequestBody final DashboardUserDTO dashboardUserDTO) {
         dashboardUserDTO.setId(id);
         if (StringUtils.isNotBlank(dashboardUserDTO.getPassword())) {
-            dashboardUserDTO.setPassword(DigestUtils.sha512Hex(dashboardUserDTO.getPassword()));
+            dashboardUserDTO.setPassword(passwordHashService.encode(dashboardUserDTO.getPassword()));
         }
         Integer updateCount = dashboardUserService.createOrUpdate(dashboardUserDTO);
         return ShenyuAdminResult.success(ShenyuResultMessage.UPDATE_SUCCESS, updateCount);
@@ -150,26 +149,46 @@ public class DashboardUserController {
     /**
      * modify dashboard user password.
      *
-     * @param id                             primary key.
+     * <p>A self-service change is authorized against the authenticated
+     * account alone: the path id must be the caller's own immutable user id,
+     * and nothing in the caller-controlled body can widen that. Resetting
+     * another account's password is the separate, permission-guarded
+     * {@link #updateDashboardUser(String, DashboardUserDTO)} operation.</p>
+     *
+     * @param id                             primary key, must be the authenticated user id.
      * @param dashboardUserModifyPasswordDTO dashboard user.
      * @return {@linkplain ShenyuAdminResult}
      */
     @PutMapping("/modify-password/{id}")
-    public ShenyuAdminResult modifyPassword(@PathVariable("id")
-                                            @Existed(provider = DashboardUserMapper.class,
-                                                    message = "user is not found") final String id,
+    public ShenyuAdminResult modifyPassword(@PathVariable("id") final String id,
                                             @Valid @RequestBody final DashboardUserModifyPasswordDTO dashboardUserModifyPasswordDTO) {
         UserInfo userInfo = (UserInfo) SecurityUtils.getSubject().getPrincipal();
         if (Objects.isNull(userInfo)) {
             return ShenyuAdminResult.error(ShenyuResultMessage.DASHBOARD_USER_LOGIN_ERROR);
         }
-        dashboardUserModifyPasswordDTO.setId(id);
-        if (!userInfo.getUserId().equals(id) && !userInfo.getUserName().equals(dashboardUserModifyPasswordDTO.getUserName())) {
+        // reject before the target account is read: the body is caller-controlled, the user id is not
+        if (!Objects.equals(userInfo.getUserId(), id)) {
             return ShenyuAdminResult.error(ShenyuResultMessage.DASHBOARD_MODIFY_PASSWORD_ERROR);
         }
-        dashboardUserModifyPasswordDTO.setPassword(DigestUtils.sha512Hex(dashboardUserModifyPasswordDTO.getPassword()));
-        dashboardUserModifyPasswordDTO.setOldPassword(DigestUtils.sha512Hex(dashboardUserModifyPasswordDTO.getOldPassword()));
+        dashboardUserModifyPasswordDTO.setId(id);
         return ShenyuAdminResult.success(ShenyuResultMessage.UPDATE_SUCCESS, dashboardUserService.modifyPassword(dashboardUserModifyPasswordDTO));
+    }
+
+    /**
+     * revoke every token issued to the given dashboard user.
+     *
+     * <p>Unlike a password change, this does not alter the credential: the
+     * account keeps its password and simply has to log in again.</p>
+     *
+     * @param id primary key.
+     * @return {@linkplain ShenyuAdminResult}
+     */
+    @PutMapping("/revoke/{id}")
+    @RequiresPermissions("system:manager:edit")
+    public ShenyuAdminResult revokeTokens(@PathVariable("id")
+                                          @Existed(provider = DashboardUserMapper.class,
+                                                  message = "user is not found") final String id) {
+        return ShenyuAdminResult.success(ShenyuResultMessage.UPDATE_SUCCESS, dashboardUserService.revokeTokens(id));
     }
     
     /**

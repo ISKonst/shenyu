@@ -21,7 +21,6 @@ import com.google.common.collect.Lists;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.RandomUtils;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.shenyu.common.config.ShenyuConfig;
 import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.dto.ConditionData;
 import org.apache.shenyu.common.dto.DiscoverySyncData;
@@ -31,20 +30,17 @@ import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.dto.convert.selector.DivideUpstream;
 import org.apache.shenyu.common.enums.MatchModeEnum;
-import org.apache.shenyu.common.enums.ParamTypeEnum;
 import org.apache.shenyu.common.enums.SelectorTypeEnum;
-import org.apache.shenyu.common.enums.TrieCacheTypeEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.common.utils.JsonUtils;
 import org.apache.shenyu.common.utils.UUIDUtils;
-import org.apache.shenyu.plugin.api.utils.SpringBeanUtils;
 import org.apache.shenyu.plugin.base.cache.BaseDataCache;
 import org.apache.shenyu.plugin.base.cache.MatchDataCache;
-import org.apache.shenyu.plugin.base.trie.ShenyuTrie;
 import org.apache.shenyu.sync.data.api.DiscoveryUpstreamDataSubscriber;
 import org.apache.shenyu.sync.data.api.PluginDataSubscriber;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -66,6 +62,7 @@ import java.util.stream.Collectors;
  * The type Plugin controller.
  */
 @RestController
+@ConditionalOnProperty(name = "shenyu.local.enabled", havingValue = "true", matchIfMissing = false)
 @RequestMapping(value = "/shenyu", produces = {MediaType.APPLICATION_JSON_VALUE, MediaType.APPLICATION_XML_VALUE})
 public class LocalPluginController {
 
@@ -114,48 +111,12 @@ public class LocalPluginController {
         final List<SelectorData> newSelectorData = CollectionUtils.isNotEmpty(selectorData) ? Lists.newArrayList(selectorData) : Collections.emptyList();
         final List<String> selectorIds = newSelectorData.stream().map(SelectorData::getId).collect(Collectors.toList());
         BaseDataCache.getInstance().removeSelectDataByPluginName(name);
-        // remove selector and rule l1 cache
+        // remove selector and rule match cache
         MatchDataCache.getInstance().removeSelectorData(name);
         MatchDataCache.getInstance().removeRuleData(name);
-        ShenyuTrie selectorTrie = SpringBeanUtils.getInstance().getBean(TrieCacheTypeEnum.SELECTOR.getTrieType());
-        ShenyuTrie ruleTrie = SpringBeanUtils.getInstance().getBean(TrieCacheTypeEnum.RULE.getTrieType());
-        ShenyuConfig shenyuConfig = SpringBeanUtils.getInstance().getBean(ShenyuConfig.class);
-        // remove selector trie cache
-        if (Boolean.TRUE.equals(shenyuConfig.getSelectorMatchCache().getTrie().getEnabled())) {
-            newSelectorData.forEach(selector -> {
-                List<ConditionData> conditionDataList = selector.getConditionList();
-                if (CollectionUtils.isNotEmpty(conditionDataList)) {
-                    List<ConditionData> filterConditions = conditionDataList.stream()
-                            .filter(conditionData -> ParamTypeEnum.URI.getName().equals(conditionData.getParamType()))
-                            .collect(Collectors.toList());
-                    if (CollectionUtils.isNotEmpty(filterConditions)) {
-                        List<String> uriPaths = filterConditions.stream().map(ConditionData::getParamValue).collect(Collectors.toList());
-                        selectorTrie.remove(uriPaths, selector, TrieCacheTypeEnum.SELECTOR);
-                    }
-                }
-            });
-        }
-        // remove rule trie cache
+        // remove rule data of the plugin's selectors
         for (String selectorId : selectorIds) {
-            List<RuleData> ruleDataList = BaseDataCache.getInstance().obtainRuleData(selectorId);
-            List<RuleData> newRuleDataList = CollectionUtils.isNotEmpty(ruleDataList) ? Lists.newArrayList(ruleDataList) : Collections.emptyList();
             BaseDataCache.getInstance().removeRuleDataBySelectorId(selectorId);
-            if (Boolean.TRUE.equals(shenyuConfig.getRuleMatchCache().getTrie().getEnabled())) {
-                if (CollectionUtils.isNotEmpty(newRuleDataList)) {
-                    newRuleDataList.forEach(rule -> {
-                        List<ConditionData> conditionDataList = rule.getConditionDataList();
-                        if (CollectionUtils.isNotEmpty(conditionDataList)) {
-                            List<ConditionData> filterConditions = conditionDataList.stream()
-                                    .filter(conditionData -> ParamTypeEnum.URI.getName().equals(conditionData.getParamType()))
-                                    .collect(Collectors.toList());
-                            if (CollectionUtils.isNotEmpty(filterConditions)) {
-                                List<String> uriPaths = filterConditions.stream().map(ConditionData::getParamValue).collect(Collectors.toList());
-                                ruleTrie.remove(uriPaths, rule, TrieCacheTypeEnum.RULE);
-                            }
-                        }
-                    });
-                }
-            }
         }
         return Mono.just(Constants.SUCCESS);
     }
@@ -247,14 +208,25 @@ public class LocalPluginController {
                 Properties properties = new Properties();
                 properties.setProperty("warmup", String.valueOf(up.getWarmup()));
                 properties.setProperty("upstreamHost", String.valueOf(up.getUpstreamHost()));
-                upstreamData.setDateUpdated(Optional.of(up.getTimestamp()).map(Timestamp::new).orElse(new Timestamp(System.currentTimeMillis())));
+                properties.setProperty("healthCheckEnabled", String.valueOf(up.isHealthCheckEnabled()));
+                upstreamData.setDateUpdated(registeredAt(up));
                 upstreamData.setProps(GsonUtils.getInstance().toJson(properties));
-                upstreamData.setDateCreated(Optional.of(up.getTimestamp()).map(Timestamp::new).orElse(new Timestamp(System.currentTimeMillis())));
+                upstreamData.setDateCreated(registeredAt(up));
                 return upstreamData;
             }).collect(Collectors.toList());
             discoverySyncData.setUpstreamDataList(discoveryUpstreamDataList);
             discoveryUpstreamDataSubscriber.onSubscribe(discoverySyncData);
         }
+    }
+
+    /**
+     * The timestamp of an upstream is a primitive long, so an upstream whose handle carries none arrives with 0.
+     *
+     * @param upstream the upstream of the selector handle
+     * @return the time the upstream was registered, or the current time when it has none
+     */
+    private static Timestamp registeredAt(final DivideUpstream upstream) {
+        return upstream.getTimestamp() > 0 ? new Timestamp(upstream.getTimestamp()) : new Timestamp(System.currentTimeMillis());
     }
 
     /**
@@ -452,8 +424,8 @@ public class LocalPluginController {
         if (Objects.isNull(ruleData.getEnabled())) {
             ruleData.setEnabled(true);
         }
-        if (Objects.isNull(ruleData.getLoged())) {
-            ruleData.setLoged(false);
+        if (Objects.isNull(ruleData.getLogged())) {
+            ruleData.setLogged(false);
         }
         if (Objects.isNull(ruleData.getMatchRestful())) {
             ruleData.setMatchRestful(false);

@@ -23,7 +23,7 @@ import org.apache.shenyu.admin.model.entity.PluginDO;
 import org.apache.shenyu.admin.model.query.PluginQuery;
 import org.apache.shenyu.admin.model.query.PluginQueryCondition;
 import org.apache.shenyu.admin.model.vo.PluginSnapshotVO;
-import org.apache.shenyu.admin.model.vo.PluginVO;
+import org.apache.shenyu.admin.model.vo.PluginListVO;
 import org.apache.shenyu.admin.validation.ExistProvider;
 
 import java.io.Serializable;
@@ -51,6 +51,14 @@ public interface PluginMapper extends ExistProvider {
      * @return {@linkplain PluginDO}
      */
     PluginDO selectById(String id);
+
+    /**
+     * Lock an existing plugin while repairing its resources.
+     *
+     * @param id primary key
+     * @return the plugin
+     */
+    PluginDO selectByIdForUpdate(String id);
 
     /**
      * select plugin by id.
@@ -211,5 +219,5 @@ public interface PluginMapper extends ExistProvider {
      * @param condition condition.
      * @return list
      */
-    List<PluginVO> searchByCondition(@Param("condition") PluginQueryCondition condition);
+    List<PluginListVO> searchByCondition(@Param("condition") PluginQueryCondition condition);
 }

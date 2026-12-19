@@ -17,30 +17,57 @@
 
 package org.apache.shenyu.plugin.mcp.server;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.shenyu.common.constant.Constants;
+import org.apache.shenyu.common.dto.ConditionData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
+import org.apache.shenyu.common.enums.ParamTypeEnum;
 import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.enums.RpcTypeEnum;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
 import org.apache.shenyu.plugin.api.context.ShenyuContext;
+import org.apache.shenyu.plugin.mcp.server.handler.McpServerPluginDataHandler;
+import org.apache.shenyu.plugin.mcp.server.holder.ShenyuMcpExchangeHolder;
 import org.apache.shenyu.plugin.mcp.server.manager.ShenyuMcpServerManager;
+import org.apache.shenyu.plugin.mcp.server.model.ShenyuMcpServer;
+import org.apache.shenyu.plugin.mcp.server.transport.ShenyuSseServerTransportProvider;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.codec.HttpMessageReader;
 import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
+import org.springframework.mock.web.server.MockServerWebExchange;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.reactive.function.server.HandlerStrategies;
+import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.server.ServerWebExchange;
+import reactor.core.Disposable;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
@@ -82,6 +109,11 @@ class McpServerPluginTest {
         mcpServerPlugin = new McpServerPlugin(shenyuMcpServerManager, messageReaders);
     }
 
+    @AfterEach
+    void tearDown() {
+        ShenyuMcpExchangeHolder.clear();
+    }
+
     @Test
     void testNamed() {
         assertEquals(PluginEnum.MCP_SERVER.getName(), mcpServerPlugin.named());
@@ -118,6 +150,7 @@ class McpServerPluginTest {
 
     @Test
     void testDoExecuteWhenCannotRoute() {
+        when(selector.getId()).thenReturn("selector-1");
         when(exchange.getAttribute(Constants.CONTEXT)).thenReturn(shenyuContext);
         when(exchange.getRequest()).thenReturn(request);
         when(request.getURI()).thenReturn(URI.create("http://localhost:8080/test"));
@@ -130,6 +163,7 @@ class McpServerPluginTest {
 
     @Test
     void testDoExecuteWhenCanRoute() {
+        when(selector.getId()).thenReturn("selector-1");
         when(exchange.getAttribute(Constants.CONTEXT)).thenReturn(shenyuContext);
         when(exchange.getRequest()).thenReturn(request);
         when(request.getURI()).thenReturn(URI.create("http://localhost:8080/mcp/sse"));
@@ -147,5 +181,236 @@ class McpServerPluginTest {
         
         String rawPath = mcpServerPlugin.getRawPath(exchange);
         assertEquals("/test/path", rawPath);
+    }
+
+    @Test
+    void testMessageResponseIsEscapedAndUtf8Encoded() throws Exception {
+        final String message = "quoted \"value\" with slash \\ and 中文\nnext";
+
+        final byte[] response = ReflectionTestUtils.invokeMethod(mcpServerPlugin, "serializeMessageResponse", message);
+        final JsonNode json = new ObjectMapper().readTree(new String(response, StandardCharsets.UTF_8));
+
+        assertEquals(message, json.get("message").asText());
+    }
+
+    @Test
+    void testPreflightWithConfiguredAllowHeaders() {
+        final McpServerPlugin plugin = new McpServerPlugin(shenyuMcpServerManager,
+                HandlerStrategies.withDefaults().messageReaders(), "Content-Type, XRequest, Authorization");
+        final MockServerWebExchange webExchange = MockServerWebExchange.from(MockServerHttpRequest
+                .options("/mcp/streamablehttp")
+                .header("Origin", "http://localhost:6274")
+                .header("Access-Control-Request-Headers", "xrequest, authorization")
+                .build());
+        webExchange.getAttributes().put(Constants.CONTEXT, new ShenyuContext());
+        webExchange.getResponse().getHeaders().setVary(List.of("Accept-Encoding"));
+        when(shenyuMcpServerManager.canRoute("/mcp/streamablehttp")).thenReturn(true);
+
+        StepVerifier.create(plugin.doExecute(webExchange, chain, selector, rule))
+                .verifyComplete();
+
+        assertEquals(HttpStatus.OK, webExchange.getResponse().getStatusCode());
+        assertEquals("http://localhost:6274",
+                webExchange.getResponse().getHeaders().getFirst("Access-Control-Allow-Origin"));
+        assertEquals("POST, OPTIONS",
+                webExchange.getResponse().getHeaders().getFirst("Access-Control-Allow-Methods"));
+        assertEquals("Content-Type, XRequest, Authorization",
+                webExchange.getResponse().getHeaders().getFirst("Access-Control-Allow-Headers"));
+        assertTrue(webExchange.getResponse().getHeaders().getVary().contains("Accept-Encoding"));
+        assertTrue(webExchange.getResponse().getHeaders().getVary().contains("Origin"));
+        assertTrue(webExchange.getResponse().getHeaders().getVary().contains("Access-Control-Request-Headers"));
+    }
+
+    @Test
+    void testPreflightWithFallbackAllowHeaders() {
+        final McpServerPlugin plugin = new McpServerPlugin(shenyuMcpServerManager,
+                HandlerStrategies.withDefaults().messageReaders());
+        final MockServerWebExchange webExchange = MockServerWebExchange.from(MockServerHttpRequest
+                .options("/mcp/streamablehttp")
+                .header("Origin", "http://localhost:6274")
+                .header("Access-Control-Request-Headers", "xrequest")
+                .build());
+        webExchange.getAttributes().put(Constants.CONTEXT, new ShenyuContext());
+        when(shenyuMcpServerManager.canRoute("/mcp/streamablehttp")).thenReturn(true);
+
+        StepVerifier.create(plugin.doExecute(webExchange, chain, selector, rule))
+                .verifyComplete();
+
+        final String allowHeaders = webExchange.getResponse().getHeaders().getFirst("Access-Control-Allow-Headers");
+        assertTrue(allowHeaders.toLowerCase(Locale.ROOT).contains("xrequest"));
+    }
+
+    /**
+     * #8045: with a custom message endpoint, the SSE connect and the subsequent
+     * JSON-RPC POST must share the same server/session, and no extra shared
+     * server may be created for the endpoint path.
+     */
+    @Test
+    void testCustomMessageEndpointKeepsSseSessionOnTheSameServer() {
+        final ShenyuMcpServerManager manager = new ShenyuMcpServerManager();
+        final McpServerPlugin plugin = new McpServerPlugin(manager,
+                HandlerStrategies.withDefaults().messageReaders());
+        final ShenyuMcpServer server = new ShenyuMcpServer();
+        server.setPath("/mcp");
+        server.setMessageEndpoint("/rpc");
+        McpServerPluginDataHandler.CACHED_SERVER.get().cachedHandle("selector-1", server);
+        when(selector.getId()).thenReturn("selector-1");
+
+        // SSE connect on the canonical server path: the transport advertises /rpc?sessionId=...
+        final ShenyuSseServerTransportProvider transport = manager.getOrCreateMcpServerTransport("/mcp", "/rpc");
+        final ServerWebExchange sseExchange = MockServerWebExchange.from(MockServerHttpRequest
+                .get("/mcp").build());
+        final AtomicReference<String> sessionId = new AtomicReference<>();
+        final Disposable sseConnection = transport.createSseFlux(
+                        ServerRequest.create(sseExchange, HandlerStrategies.withDefaults().messageReaders()))
+                .subscribe(event -> {
+                    if (Objects.isNull(sessionId.get())) {
+                        final Matcher matcher = Pattern.compile("sessionId=([A-Za-z0-9-]+)")
+                                .matcher(String.valueOf(event.data()));
+                        if (matcher.find()) {
+                            sessionId.set(matcher.group(1));
+                        }
+                    }
+                });
+        try {
+            await().atMost(Duration.ofSeconds(5))
+                    .until(() -> Objects.nonNull(sessionId.get()));
+
+            // the JSON-RPC POST on the custom endpoint reaches the same session
+            final MockServerWebExchange messageExchange = MockServerWebExchange.from(MockServerHttpRequest
+                    .post("/mcp/rpc?sessionId=" + sessionId)
+                    .header("Content-Type", "application/json")
+                    .body("{\"jsonrpc\":\"2.0\",\"id\":\"init-1\",\"method\":\"initialize\","
+                            + "\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
+                            + "\"clientInfo\":{\"name\":\"test-client\",\"version\":\"1.0.0\"}}}"));
+            messageExchange.getAttributes().put(Constants.CONTEXT, new ShenyuContext());
+
+            StepVerifier.create(plugin.doExecute(messageExchange, chain, selector, rule))
+                    .verifyComplete();
+
+            // The SDK answers over SSE and completes empty; acknowledge the POST
+            // without creating a fresh transport under the message endpoint.
+            assertFalse(manager.hasMcpServer("/mcp/rpc"),
+                    "no extra shared server may be created under the message endpoint path");
+            assertEquals(HttpStatus.OK, messageExchange.getResponse().getStatusCode());
+        } finally {
+            sseConnection.dispose();
+            McpServerPluginDataHandler.CACHED_SERVER.get().getAllCache().clear();
+        }
+    }
+
+    /**
+     * Unknown SSE session IDs must not retain the request exchange in the global holder.
+     */
+    @Test
+    void testUnknownSseSessionsDoNotRetainExchanges() {
+        final ShenyuMcpServerManager manager = new ShenyuMcpServerManager();
+        final McpServerPlugin plugin = new McpServerPlugin(manager,
+                HandlerStrategies.withDefaults().messageReaders());
+        final ShenyuMcpServer server = new ShenyuMcpServer();
+        server.setPath("/mcp");
+        server.setMessageEndpoint("/rpc");
+        McpServerPluginDataHandler.CACHED_SERVER.get().cachedHandle("selector-1", server);
+        when(selector.getId()).thenReturn("selector-1");
+        manager.getOrCreateMcpServerTransport("/mcp", "/rpc");
+
+        try {
+            for (int index = 0; index < 8; index++) {
+                final String sessionId = "missing-session-" + index;
+                final MockServerWebExchange messageExchange = MockServerWebExchange.from(MockServerHttpRequest
+                        .post("/mcp/rpc?sessionId=" + sessionId)
+                        .header("Content-Type", "application/json")
+                        .build());
+                messageExchange.getAttributes().put(Constants.CONTEXT, new ShenyuContext());
+
+                StepVerifier.create(plugin.doExecute(messageExchange, chain, selector, rule))
+                        .verifyComplete();
+
+                assertEquals(HttpStatus.NOT_FOUND, messageExchange.getResponse().getStatusCode());
+                assertNull(ShenyuMcpExchangeHolder.get(sessionId));
+            }
+        } finally {
+            McpServerPluginDataHandler.CACHED_SERVER.get().getAllCache().clear();
+        }
+    }
+
+    /**
+     * A selector whose handle names no message endpoint serves the default one: a JSON-RPC POST to it is
+     * routed to the message endpoint, as it is for a selector which names the endpoint.
+     */
+    @Test
+    void testSelectorHandleWithoutMessageEndpointServesTheDefaultMessageEndpoint() {
+        final ShenyuMcpServerManager manager = new ShenyuMcpServerManager();
+        final McpServerPlugin plugin = new McpServerPlugin(manager,
+                HandlerStrategies.withDefaults().messageReaders());
+        ConditionData condition = new ConditionData();
+        condition.setParamType(ParamTypeEnum.URI.getName());
+        condition.setParamValue("/mcp/**");
+        SelectorData selectorData = new SelectorData();
+        selectorData.setId("selector-default-endpoint");
+        selectorData.setConditionList(Collections.singletonList(condition));
+        selectorData.setHandle("{}");
+        when(selector.getId()).thenReturn("selector-default-endpoint");
+
+        try {
+            new McpServerPluginDataHandler(manager).handlerSelector(selectorData);
+
+            final MockServerWebExchange messageExchange = MockServerWebExchange.from(MockServerHttpRequest
+                    .post("/mcp/message?sessionId=missing-session")
+                    .header("Content-Type", "application/json")
+                    .build());
+            messageExchange.getAttributes().put(Constants.CONTEXT, new ShenyuContext());
+
+            StepVerifier.create(plugin.doExecute(messageExchange, chain, selector, rule))
+                    .verifyComplete();
+
+            assertEquals(HttpStatus.NOT_FOUND, messageExchange.getResponse().getStatusCode());
+        } finally {
+            McpServerPluginDataHandler.CACHED_SERVER.get().getAllCache().clear();
+        }
+    }
+
+    /**
+     * A JSON-RPC notification routed through the real plugin path must be
+     * acknowledged with HTTP 202 and an empty body, not a serialized null
+     * response body.
+     */
+    @Test
+    void testStreamableHttpNotificationReturnsEmptyBodyViaPluginPath() {
+        final ShenyuMcpServerManager manager = new ShenyuMcpServerManager();
+        manager.getOrCreateStreamableHttpTransport("/mcp/streamablehttp");
+        final McpServerPlugin plugin = new McpServerPlugin(manager,
+                HandlerStrategies.withDefaults().messageReaders());
+
+        // Initialize a session through the plugin path.
+        final MockServerWebExchange initExchange = MockServerWebExchange.from(MockServerHttpRequest
+                .post("/mcp/streamablehttp")
+                .header("Content-Type", "application/json")
+                .body("{\"jsonrpc\":\"2.0\",\"id\":\"init-1\",\"method\":\"initialize\","
+                        + "\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
+                        + "\"clientInfo\":{\"name\":\"test-client\",\"version\":\"1.0.0\"}}}"));
+        initExchange.getAttributes().put(Constants.CONTEXT, new ShenyuContext());
+
+        StepVerifier.create(plugin.doExecute(initExchange, chain, selector, rule))
+                .verifyComplete();
+
+        assertEquals(HttpStatus.OK, initExchange.getResponse().getStatusCode());
+        final String sessionId = initExchange.getResponse().getHeaders().getFirst("Mcp-Session-Id");
+        assertNotNull(sessionId);
+
+        // Send a notification on the same session through the plugin path.
+        final MockServerWebExchange notificationExchange = MockServerWebExchange.from(MockServerHttpRequest
+                .post("/mcp/streamablehttp")
+                .header("Content-Type", "application/json")
+                .header("Mcp-Session-Id", sessionId)
+                .body("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}"));
+        notificationExchange.getAttributes().put(Constants.CONTEXT, new ShenyuContext());
+
+        StepVerifier.create(plugin.doExecute(notificationExchange, chain, selector, rule))
+                .verifyComplete();
+
+        assertEquals(HttpStatus.ACCEPTED, notificationExchange.getResponse().getStatusCode());
+        assertEquals(sessionId, notificationExchange.getResponse().getHeaders().getFirst("Mcp-Session-Id"));
+        assertEquals("", notificationExchange.getResponse().getBodyAsString().block());
     }
 }

@@ -19,7 +19,7 @@ package org.apache.shenyu.loadbalancer.entity;
 
 import java.net.URI;
 import java.util.Collection;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.Map;
 
 /**
@@ -33,13 +33,19 @@ public class LoadBalanceData {
     
     private URI url;
     
-    private Map<String, Collection<String>> headers = new HashMap<>();
+    private Map<String, Collection<String>> headers = Collections.emptyMap();
     
-    private Map<String, String> cookies = new HashMap<>();
+    private Map<String, String> cookies = Collections.emptyMap();
     
-    private Map<String, Object> attributes = new HashMap<>();
+    private Map<String, Object> attributes = Collections.emptyMap();
     
-    private Map<String, Collection<String>> queryParams = new HashMap<>();
+    private Map<String, Collection<String>> queryParams = Collections.emptyMap();
+
+    /**
+     * An explicit deterministic hash key. When set, hash-based selection uses it
+     * instead of the client ip; every other algorithm ignores it (#8037).
+     */
+    private String hashKey;
     
     /**
      * Instantiates a new Load balance data.
@@ -200,5 +206,23 @@ public class LoadBalanceData {
      */
     public void setIp(final String ip) {
         this.ip = ip;
+    }
+
+    /**
+     * Get the explicit deterministic hash key.
+     *
+     * @return the hash key, or null when not set
+     */
+    public String getHashKey() {
+        return hashKey;
+    }
+
+    /**
+     * Set the explicit deterministic hash key.
+     *
+     * @param hashKey the hash key
+     */
+    public void setHashKey(final String hashKey) {
+        this.hashKey = hashKey;
     }
 }

@@ -52,6 +52,33 @@ public interface SelectorMapper extends ExistProvider {
     SelectorDO selectById(String id);
 
     /**
+     * Select a selector while holding the database row lock.
+     *
+     * @param id selector id
+     * @return selector
+     */
+    SelectorDO selectByIdForUpdate(String id);
+
+    /**
+     * select selector namespace id by id.
+     *
+     * @param id primary key.
+     * @return namespace id, or null when the selector does not exist
+     */
+    String selectNamespaceIdById(String id);
+
+    /**
+     * Lock a selector without locking other selectors of the same plugin.
+     *
+     * @param name selector name
+     * @param pluginName plugin name
+     * @param namespaceId namespace id
+     * @return selector
+     */
+    SelectorDO findByNameAndPluginNameAndNamespaceIdForUpdate(@Param("name") String name,
+            @Param("pluginName") String pluginName, @Param("namespaceId") String namespaceId);
+
+    /**
      * Select selector by a list of ids.
      *
      * @param idSet a list of ids
@@ -86,6 +113,15 @@ public interface SelectorMapper extends ExistProvider {
     List<SelectorDO> findByPluginIdsAndNamespaceId(@Param("list") List<String> pluginIds, String namespaceId);
 
     /**
+     * Read the current selectors while validating related AI policy changes.
+     *
+     * @param pluginIds plugin ids
+     * @param namespaceId namespace
+     * @return locked selectors
+     */
+    List<SelectorDO> findByPluginIdsAndNamespaceIdForUpdate(@Param("list") List<String> pluginIds, @Param("namespaceId") String namespaceId);
+
+    /**
      * Find list by plugin id.
      *
      * @param pluginIds   the plugin ids
@@ -113,6 +149,19 @@ public interface SelectorMapper extends ExistProvider {
     SelectorDO findByNameAndPluginIdAndNamespaceId(@Param("name") String name,
                                                    @Param("pluginId") String pluginId,
                                                    @Param("namespaceId") String namespaceId);
+
+    /**
+     * Read the current selector while holding the registration transaction's plugin lock.
+     * FOR UPDATE forces a current read rather than an older REPEATABLE READ snapshot.
+     *
+     * @param name selector name
+     * @param pluginId plugin identifier
+     * @param namespaceId namespace identifier
+     * @return existing selector, or null
+     */
+    SelectorDO findByNameAndPluginIdAndNamespaceIdForUpdate(@Param("name") String name,
+                                                          @Param("pluginId") String pluginId,
+                                                          @Param("namespaceId") String namespaceId);
 
     /**
      * count selector by query.

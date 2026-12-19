@@ -24,6 +24,7 @@ import org.apache.shenyu.admin.listener.DataChangedEvent;
 import org.apache.shenyu.admin.mapper.DiscoveryUpstreamMapper;
 import org.apache.shenyu.admin.model.dto.DiscoveryHandlerDTO;
 import org.apache.shenyu.admin.model.dto.ProxySelectorDTO;
+import org.apache.shenyu.admin.service.fencing.RegistrationFencingGuard;
 import org.apache.shenyu.admin.transfer.DiscoveryTransfer;
 import org.apache.shenyu.common.enums.ConfigGroupEnum;
 import org.apache.shenyu.common.enums.DataEventTypeEnum;
@@ -48,6 +49,17 @@ public class DefaultDiscoveryProcessor extends AbstractDiscoveryProcessor {
         super(discoveryUpstreamMapper);
     }
 
+    /**
+     * DefaultDiscoveryProcessor.
+     *
+     * @param discoveryUpstreamMapper discoveryUpstreamMapper
+     * @param registrationFencingGuard selector write guard
+     */
+    public DefaultDiscoveryProcessor(final DiscoveryUpstreamMapper discoveryUpstreamMapper,
+                                     final RegistrationFencingGuard registrationFencingGuard) {
+        super(discoveryUpstreamMapper, registrationFencingGuard);
+    }
+
     @Override
     public void createProxySelector(final DiscoveryHandlerDTO discoveryHandlerDTO, final ProxySelectorDTO proxySelectorDTO) {
         ShenyuInstanceRegisterRepository shenyuInstanceRegisterRepository = getShenyuDiscoveryService(discoveryHandlerDTO.getDiscoveryId());
@@ -56,9 +68,6 @@ public class DefaultDiscoveryProcessor extends AbstractDiscoveryProcessor {
             throw new ShenyuAdminException(String.format("before start ProxySelector you need init DiscoveryId=%s", discoveryHandlerDTO.getDiscoveryId()));
         }
 
-        if (!shenyuInstanceRegisterRepository.serviceExists(key)) {
-            throw new ShenyuAdminException(String.format("shenyu discovery start watcher need you has this key %s in Discovery", key));
-        }
         Set<String> cacheKey = getCacheKey(discoveryHandlerDTO.getDiscoveryId());
         if (Objects.nonNull(cacheKey) && cacheKey.contains(key)) {
             LOG.info("shenyu discovery has watcher key = {}", key);
@@ -66,6 +75,7 @@ public class DefaultDiscoveryProcessor extends AbstractDiscoveryProcessor {
             return;
         }
         final DataChangedEventListener discoveryDataChangedEventListener = getDiscoveryDataChangedEventListener(discoveryHandlerDTO, proxySelectorDTO);
+        // Subscribe even when no instance is currently available so an offline service can recover.
         shenyuInstanceRegisterRepository.watchInstances(key, (selectKey, selectValue, event) -> {
             if (event.equals(ChangedEventListener.Event.ADDED)) {
                 discoveryDataChangedEventListener.onChange(new DiscoveryDataChangedEvent(selectKey, selectValue, DiscoveryDataChangedEvent.Event.ADDED));
@@ -78,7 +88,7 @@ public class DefaultDiscoveryProcessor extends AbstractDiscoveryProcessor {
             }
         });
         cacheKey.add(key);
-        super.addChangedEventListener(discoveryHandlerDTO.getDiscoveryId(), discoveryDataChangedEventListener);
+        super.addChangedEventListener(discoveryHandlerDTO.getDiscoveryId(), key, discoveryDataChangedEventListener);
         DataChangedEvent dataChangedEvent = new DataChangedEvent(ConfigGroupEnum.PROXY_SELECTOR, DataEventTypeEnum.CREATE,
                 Collections.singletonList(DiscoveryTransfer.INSTANCE.mapToData(proxySelectorDTO)));
         publishEvent(dataChangedEvent);

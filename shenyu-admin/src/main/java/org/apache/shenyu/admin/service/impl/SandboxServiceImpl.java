@@ -20,7 +20,6 @@ package org.apache.shenyu.admin.service.impl;
 import java.util.Set;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
-import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.admin.model.dto.ProxyGatewayDTO;
 import org.apache.shenyu.admin.model.entity.AppAuthDO;
@@ -39,6 +38,7 @@ import org.apache.shenyu.common.utils.JsonUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StreamUtils;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.util.UriComponents;
 import org.springframework.web.util.UriComponentsBuilder;
@@ -90,13 +90,12 @@ public class SandboxServiceImpl implements SandboxService {
             throw new ShenyuException(proxyHostPort + " is not allowed.");
         }
 
-        String signContent = null;
         String sign = null;
+        String timestamp = String.valueOf(Instant.now().toEpochMilli());
         if (StringUtils.isNotEmpty(appKey)) {
-            String timestamp = String.valueOf(Instant.now().toEpochMilli());
             String secureKey = getSecureKey(appKey);
             Assert.notBlack(secureKey, Constants.SIGN_APP_KEY_IS_NOT_EXIST);
-            signContent = ShenyuSignatureUtils.getSignContent(secureKey, timestamp, uriComponents.getPath());
+            String signContent = ShenyuSignatureUtils.getSignContent(secureKey, timestamp, uriComponents.getPath());
             sign = ShenyuSignatureUtils.generateSign(signContent);
             header.put("timestamp", timestamp);
             header.put("appKey", appKey);
@@ -107,19 +106,23 @@ public class SandboxServiceImpl implements SandboxService {
         // Public request parameters.
         Map<String, Object> reqParams = this.buildReqBizParams(proxyGatewayDTO);
         List<HttpUtils.UploadFile> files = this.uploadFiles(request);
-        Response resp = HTTP_UTILS.requestCall(uriComponents.toUriString(), reqParams, header, HttpUtils.HTTPMethod.fromValue(proxyGatewayDTO.getHttpMethod()), files);
-        ResponseBody body = resp.body();
+        try (Response resp = HTTP_UTILS.requestCall(uriComponents.toUriString(), reqParams, header, HttpUtils.HTTPMethod.fromValue(proxyGatewayDTO.getHttpMethod()), files)) {
+            ResponseBody body = resp.body();
 
-        if (Objects.isNull(body)) {
-            return;
-        }
-        if (StringUtils.isNotEmpty(appKey)) {
-            response.addHeader("sandbox-beforesign", UriUtils.encode(signContent, StandardCharsets.UTF_8));
-            response.addHeader("sandbox-sign", UriUtils.encode(sign, StandardCharsets.UTF_8));
-        }
+            if (Objects.isNull(body)) {
+                return;
+            }
+            if (StringUtils.isNotEmpty(appKey)) {
+                String signContentWithoutSecret = "path" + uriComponents.getPath()
+                        + "timestamp" + timestamp
+                        + "version" + ShenyuSignatureUtils.VERSION;
+                response.addHeader("sandbox-beforesign", UriUtils.encode(signContentWithoutSecret, StandardCharsets.UTF_8));
+                response.addHeader("sandbox-sign", UriUtils.encode(sign, StandardCharsets.UTF_8));
+            }
 
-        IOUtils.copy(body.byteStream(), response.getOutputStream());
-        response.flushBuffer();
+            StreamUtils.copy(body.byteStream(), response.getOutputStream());
+            response.flushBuffer();
+        }
     }
 
     private Set<String> getPermitHostPorts() {

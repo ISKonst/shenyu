@@ -22,7 +22,8 @@ import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.convert.selector.GrpcUpstream;
 import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.utils.JsonUtils;
-import org.apache.shenyu.plugin.base.handler.DiscoveryUpstreamDataHandler;
+import org.apache.shenyu.plugin.base.handler.AbstractDiscoveryUpstreamDataHandler;
+import org.apache.shenyu.plugin.base.utils.UpstreamProps;
 import org.apache.shenyu.plugin.grpc.cache.ApplicationConfigCache;
 import org.apache.shenyu.plugin.grpc.cache.GrpcClientCache;
 import org.slf4j.Logger;
@@ -39,42 +40,58 @@ import java.util.stream.Collectors;
 /**
  *  GrpcDiscoveryUpstreamDataHandler.
  */
-public class GrpcDiscoveryUpstreamDataHandler implements DiscoveryUpstreamDataHandler {
-    
+public class GrpcDiscoveryUpstreamDataHandler extends AbstractDiscoveryUpstreamDataHandler<GrpcUpstream> {
+
     private static final Logger LOG = LoggerFactory.getLogger(GrpcDiscoveryUpstreamDataHandler.class);
 
     @Override
     public void handlerDiscoveryUpstreamData(final DiscoverySyncData discoverySyncData) {
-        if (Objects.isNull(discoverySyncData) || Objects.isNull(discoverySyncData.getSelectorId())) {
-            return;
+        if (Objects.nonNull(discoverySyncData) && Objects.nonNull(discoverySyncData.getSelectorId())) {
+            LOG.info("discovery grpc upstream data:{}", JsonUtils.toJson(discoverySyncData));
         }
-        LOG.info("discovery grpc upstream data:{}", JsonUtils.toJson(discoverySyncData));
-        final String selectorId = discoverySyncData.getSelectorId();
-        final List<GrpcUpstream> upstreams = convertUpstreamList(discoverySyncData.getUpstreamDataList());
-        final List<GrpcUpstream> grayUpstreamList = upstreams.stream().filter(GrpcUpstream::isGray).toList();
-        if (!grayUpstreamList.isEmpty()) {
-            ApplicationConfigCache.getInstance().handlerUpstream(discoverySyncData.getSelectorId(), grayUpstreamList);
-        } else {
-            ApplicationConfigCache.getInstance().handlerUpstream(discoverySyncData.getSelectorId(), upstreams);
-        }
-        GrpcClientCache.initGrpcClient(selectorId);
-    }
-
-    private List<GrpcUpstream> convertUpstreamList(final List<DiscoveryUpstreamData> upstreamList) {
-        if (ObjectUtils.isEmpty(upstreamList)) {
-            return Collections.emptyList();
-        }
-        return upstreamList.stream().map(u -> GrpcUpstream.builder()
-                .protocol(u.getProtocol())
-                .upstreamUrl(u.getUrl())
-                .weight(u.getWeight())
-                .status(0 == u.getStatus())
-                .timestamp(Optional.ofNullable(u.getDateCreated()).map(Timestamp::getTime).orElse(System.currentTimeMillis()))
-                .build()).collect(Collectors.toList());
+        super.handlerDiscoveryUpstreamData(discoverySyncData);
     }
 
     @Override
     public String pluginName() {
         return PluginEnum.GRPC.getName();
+    }
+
+    @Override
+    protected List<GrpcUpstream> convertUpstreamList(final List<DiscoveryUpstreamData> upstreamList) {
+        if (ObjectUtils.isEmpty(upstreamList)) {
+            return Collections.emptyList();
+        }
+        return upstreamList.stream().map(u -> {
+            UpstreamProps props = UpstreamProps.parse(u.getProps());
+            return GrpcUpstream.builder()
+                    .protocol(u.getProtocol())
+                    .upstreamUrl(u.getUrl())
+                    .weight(u.getWeight())
+                    .status(0 == u.getStatus())
+                    .timestamp(Optional.ofNullable(u.getDateCreated()).map(Timestamp::getTime).orElse(System.currentTimeMillis()))
+                    .healthCheckEnabled(props.isHealthCheckEnabled())
+                    .build();
+        }).collect(Collectors.toList());
+    }
+
+    @Override
+    protected boolean isGray(final GrpcUpstream upstream) {
+        return upstream.isGray();
+    }
+
+    @Override
+    protected void submitUpstreamData(final String selectorId, final List<GrpcUpstream> upstreamList) {
+        ApplicationConfigCache.getInstance().handlerUpstream(selectorId, upstreamList);
+    }
+
+    @Override
+    protected void afterSubmitUpstreamData(final String selectorId) {
+        GrpcClientCache.initGrpcClient(selectorId);
+    }
+
+    @Override
+    protected void removeUpstreamData(final String selectorId) {
+        ApplicationConfigCache.getInstance().invalidate(selectorId);
     }
 }

@@ -26,14 +26,14 @@ import org.apache.shenyu.admin.model.dto.AppAuthDTO;
 import org.apache.shenyu.admin.model.dto.AuthApplyDTO;
 import org.apache.shenyu.admin.model.dto.AuthPathWarpDTO;
 import org.apache.shenyu.admin.model.dto.BatchCommonDTO;
+import org.apache.shenyu.admin.model.dto.UpdateSkDTO;
 import org.apache.shenyu.admin.model.page.CommonPager;
 import org.apache.shenyu.admin.model.page.PageParameter;
 import org.apache.shenyu.admin.model.query.AppAuthQuery;
 import org.apache.shenyu.admin.model.result.ShenyuAdminResult;
-import org.apache.shenyu.admin.model.vo.AppAuthVO;
+import org.apache.shenyu.admin.model.vo.AppAuthListVO;
 import org.apache.shenyu.admin.service.AppAuthService;
 import org.apache.shenyu.admin.service.PageService;
-import org.apache.shenyu.admin.service.provider.AppKeyProvider;
 import org.apache.shenyu.admin.utils.ShenyuResultMessage;
 import org.apache.shenyu.admin.validation.annotation.Existed;
 import org.apache.shiro.authz.annotation.RequiresPermissions;
@@ -52,7 +52,7 @@ import java.util.List;
  * this is application authority controller.
  */
 @RestApi("/appAuth")
-public class AppAuthController implements PagedController<AppAuthQuery, AppAuthVO> {
+public class AppAuthController implements PagedController<AppAuthQuery, AppAuthListVO> {
 
     private final AppAuthService appAuthService;
 
@@ -78,16 +78,13 @@ public class AppAuthController implements PagedController<AppAuthQuery, AppAuthV
     /**
      * Update sk of App auth.
      *
-     * @param appKey    the app key
-     * @param appSecret the app secret
+     * @param updateSkDTO the update sk dto
      * @return the shenyu result
      */
-    @GetMapping("/updateSk")
-    public ShenyuAdminResult updateSk(@RequestParam("appKey")
-                                      @Existed(message = "app key not existed",
-                                              provider = AppKeyProvider.class) final String appKey,
-                                      @RequestParam("appSecret") final String appSecret) {
-        return appAuthService.updateAppSecretByAppKey(appKey, appSecret);
+    @PostMapping("/updateSk")
+    @RequiresPermissions("system:authen:edit")
+    public ShenyuAdminResult updateSk(@Valid @RequestBody final UpdateSkDTO updateSkDTO) {
+        return appAuthService.updateAppSecretByAppKey(updateSkDTO.getAppKey(), updateSkDTO.getAppSecret());
     }
 
     /**
@@ -112,7 +109,7 @@ public class AppAuthController implements PagedController<AppAuthQuery, AppAuthV
         query.setAppKey(appKey);
         query.setPageParameter(new PageParameter(currentPage, pageSize));
         query.setNamespaceId(namespaceId);
-        CommonPager<AppAuthVO> commonPager = appAuthService.listByPage(query);
+        CommonPager<AppAuthListVO> commonPager = appAuthService.listByPage(query);
         return ShenyuAdminResult.success(ShenyuResultMessage.QUERY_SUCCESS, commonPager);
     }
 
@@ -227,7 +224,7 @@ public class AppAuthController implements PagedController<AppAuthQuery, AppAuthV
     }
 
     @Override
-    public PageService<AppAuthQuery, AppAuthVO> pageService() {
+    public PageService<AppAuthQuery, AppAuthListVO> pageService() {
         return appAuthService;
     }
 }
